@@ -13,6 +13,8 @@ namespace mpvnet
     {
         public CommandItem InputItem { get; set; }
         string NewKey = "";
+        HwndSource _hwndSource;
+        HwndSourceHook _hwndHook;
 
         uint MAPVK_VK_TO_VSC = 0;
 
@@ -28,6 +30,9 @@ namespace mpvnet
         {
             InitializeComponent();
             DataContext = this;
+            Title = I18n._("Learn Input");
+            ConfirmButton.Content = I18n._("Confirm");
+            ClearButton.Content = I18n._("Clear");
         }
 
         public Theme Theme => Theme.Current;
@@ -161,14 +166,15 @@ namespace mpvnet
                 text = text.ToUpper();
 
             string keyString = ToUnicode(vk);
+            bool isAltGr = isCtrl && isAlt && keyString != "";
 
-            if (isAlt && !isCtrl)
+            if (isAlt && !isAltGr)
                 text = "ALT+" + text;
 
             if (isShift && keyString == "")
                 text = "SHIFT+" + text;
 
-            if (isCtrl && !(keyString != "" && isCtrl && isAlt))
+            if (isCtrl && !isAltGr)
                 text = "CTRL+" + text;
 
             if (!string.IsNullOrEmpty(text))
@@ -201,9 +207,25 @@ namespace mpvnet
 
         void Window_Loaded(object sender, RoutedEventArgs e)
         {
-            HwndSource source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
-            source.AddHook(new HwndSourceHook(WndProc));
+            _hwndSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+            if (_hwndSource != null)
+            {
+                _hwndHook = new HwndSourceHook(WndProc);
+                _hwndSource.AddHook(_hwndHook);
+            }
             SetKey(InputItem.Input);
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            if (_hwndSource != null && _hwndHook != null)
+            {
+                _hwndSource.RemoveHook(_hwndHook);
+                _hwndHook = null;
+                _hwndSource = null;
+            }
+
+            base.OnClosed(e);
         }
 
         void ConfirmButton_Click(object sender, RoutedEventArgs e)
@@ -214,7 +236,7 @@ namespace mpvnet
 
         void ClearButton_Click(object sender, RoutedEventArgs e)
         {
-            InputItem.Input = "_";
+            InputItem.Input = "";
             Close();
         }
 

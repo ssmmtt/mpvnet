@@ -29,8 +29,7 @@ namespace mpvnet
 
                 if (line == "")
                 {
-                    currentGroup = new ConfSection();
-                    sections.Add(currentGroup);
+                    currentGroup = null;
                 }
                 else if (line.Contains("="))
                 {
@@ -40,8 +39,9 @@ namespace mpvnet
                         sections.Add(currentGroup);
                     }
 
-                    string name = line.Substring(0, line.IndexOf("=")).Trim();
-                    string value = line.Substring(line.IndexOf("=") + 1).Trim();
+                    int eq = line.IndexOf('=');
+                    string name = line.Substring(0, eq).Trim();
+                    string value = line.Substring(eq + 1).Trim();
 
                     currentGroup.Items.Add(new StringPair() { Name = name, Value = value });
                 }

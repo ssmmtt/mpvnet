@@ -48,6 +48,7 @@ namespace mpvnet
                     StringSetting stringSetting = new StringSetting();
                     baseSetting = stringSetting;
                     stringSetting.Default = section.HasName("default") ? section.GetValue("default") : "";
+                    stringSetting.Value = stringSetting.Default;
                 }
 
                 baseSetting.Name   = section.GetValue("name");
@@ -56,7 +57,8 @@ namespace mpvnet
 
                 if (section.HasName("help"))  baseSetting.Help = section.GetValue("help");
                 if (section.HasName("url"))   baseSetting.URL = section.GetValue("url");
-                if (section.HasName("width")) baseSetting.Width = Convert.ToInt32(section.GetValue("width"));
+                if (section.HasName("width") && int.TryParse(section.GetValue("width"), out int width))
+                    baseSetting.Width = width;
                 if (section.HasName("type"))  baseSetting.Type = section.GetValue("type");
 
                 if (baseSetting.Help.ContainsEx("\\n"))
@@ -175,7 +177,11 @@ namespace mpvnet
             if (string.IsNullOrEmpty(url))
                 return;
 
-            NavigateUri = new Uri(url);
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri uri))
+                return;
+
+            NavigateUri = uri;
+            RequestNavigate -= HyperLinkEx_RequestNavigate;
             RequestNavigate += HyperLinkEx_RequestNavigate;
             Inlines.Clear();
             Inlines.Add(url);

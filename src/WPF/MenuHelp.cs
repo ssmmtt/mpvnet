@@ -14,16 +14,18 @@ namespace mpvnet
 
             for (int x = 0; x < a.Length; x++)
             {
+                string escapedHeader = a[x].Replace("_", "__");
                 bool found = false;
 
-                foreach (MenuItem i in itemCollection.OfType<MenuItem>())
+                if (x < a.Length - 1)
                 {
-                    if (x < a.Length - 1)
+                    foreach (MenuItem i in itemCollection.OfType<MenuItem>())
                     {
-                        if ((string)i.Header == a[x])
+                        if (i.Header is string h && h == escapedHeader)
                         {
                             found = true;
                             itemCollection = i.Items;
+                            break;
                         }
                     }
                 }
@@ -36,15 +38,14 @@ namespace mpvnet
                             itemCollection.Add(new Separator());
                         else
                         {
-                            MenuItem item = new MenuItem() { Header = a[x] };
+                            MenuItem item = new MenuItem() { Header = escapedHeader };
                             itemCollection.Add(item);
-                            itemCollection = item.Items;
                             return item;
                         }
                     }
                     else
                     {
-                        MenuItem item = new MenuItem() { Header = a[x] };
+                        MenuItem item = new MenuItem() { Header = escapedHeader };
                         itemCollection.Add(item);
                         itemCollection = item.Items;
                     }

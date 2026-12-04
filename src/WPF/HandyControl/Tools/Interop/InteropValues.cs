@@ -259,6 +259,7 @@ namespace HandyControl.Tools.Interop
             }
         }
 
+#pragma warning disable 0649
         internal struct BLENDFUNCTION
         {
             public byte BlendOp;
@@ -296,6 +297,7 @@ namespace HandyControl.Tools.Interop
             internal uint biClrUsed;
             internal uint biClrImportant;
         }
+#pragma warning restore 0649
 
         [Flags]
         internal enum RedrawWindowFlags : uint

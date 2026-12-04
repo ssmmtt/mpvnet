@@ -22,6 +22,8 @@ namespace mpvnet
         public ObservableCollection<string> FilterStrings { get; } = new ObservableCollection<string>();
         string InitialContent;
         string ThemeConf = GetThemeConf();
+        string InitialLanguage = App.LanguagePreference;
+        const string ExclusiveFilterToken = "mpvnet:";
 
         public ConfWindow()
         {
@@ -36,8 +38,20 @@ namespace mpvnet
             LoadConf(App.ConfPath);
             LoadSettings();
             InitialContent = GetCompareString();
-            SearchControl.Text = App.Settings.ConfigEditorSearch;
-            FilterListBox.SelectedItem = SearchControl.Text.TrimEnd(':');
+
+            string initialSearch = App.Settings.ConfigEditorSearch ?? "";
+            string trimmedCategory = initialSearch.TrimEnd(':');
+
+            if (string.IsNullOrWhiteSpace(initialSearch) ||
+                (initialSearch.EndsWith(":") && initialSearch != ExclusiveFilterToken && !FilterStrings.Contains(trimmedCategory)))
+            {
+                if (FilterStrings.Count > 0)
+                    initialSearch = FilterStrings[0] + ":";
+            }
+
+            SearchControl.Text = initialSearch;
+            if (initialSearch.EndsWith(":") && FilterStrings.Contains(initialSearch.TrimEnd(':')))
+                FilterListBox.SelectedItem = initialSearch.TrimEnd(':');
         }
 
         static string GetThemeConf() => App.IsDarkMode + App.DarkTheme + App.LightTheme;
@@ -84,8 +98,16 @@ namespace mpvnet
             if (InitialContent == GetCompareString())
                 return;
 
-            File.WriteAllText(Core.ConfPath, GetContent("mpv"));
-            File.WriteAllText(App.ConfPath, GetContent("mpvnet"));
+            try
+            {
+                File.WriteAllText(Core.ConfPath, GetContent("mpv"));
+                File.WriteAllText(App.ConfPath, GetContent("mpvnet"));
+            }
+            catch (Exception ex)
+            {
+                App.ShowException(ex);
+                return;
+            }
 
             foreach (SettingBase item in SettingsDefinitions)
             {
@@ -93,19 +115,28 @@ namespace mpvnet
                 {
                     if (item.File == "mpv")
                     {
-                        Core.ProcessProperty(item.Name, item.Value);
-                        Core.SetPropertyString(item.Name, item.Value);
+                        if (string.IsNullOrEmpty(item.Value) && string.IsNullOrEmpty(item.Default))
+                            Core.Conf.Remove(item.Name);
+                        else
+                            Core.Conf[item.Name] = item.Value ?? "";
+
+                        Core.ProcessProperty(item.Name, item.Value ?? "");
+                        if (!string.IsNullOrEmpty(item.Value) || item.Type == "string" || item.Type == "folder")
+                            Core.SetPropertyString(item.Name, item.Value ?? "");
                     }
                     else if (item.File == "mpvnet")
-                        App.ProcessProperty(item.Name, item.Value, true);
+                    {
+                        App.Conf[item.Name] = item.Value ?? "";
+                        App.ProcessProperty(item.Name, item.Value ?? "", true);
+                    }
                 }
             }
 
             App.InitTheme();
             App.UpdateWpfColors();
 
-            if (ThemeConf != GetThemeConf())
-                MessageBox.Show("Changed theme settings require mpv.net being restarted.", "Info");
+            if (ThemeConf != GetThemeConf() || InitialLanguage != App.LanguagePreference)
+                Msg.ShowInfo(I18n._("Changed theme or language settings require mpv.net to be restarted."));
         }
 
         string GetCompareString()
@@ -145,7 +176,7 @@ namespace mpvnet
                     comment = "";
                     isSectionItem = true;
                 }
-                else if (line.Contains("="))
+                else
                 {
                     ConfItem item = new ConfItem();
                     item.File = Path.GetFileNameWithoutExtension(file);
@@ -155,27 +186,72 @@ namespace mpvnet
                     item.Section = section;
                     section = "";
 
-                    if (line.Contains("#") && !line.Contains("'") && !line.Contains("\""))
+                    int commentIdx = FindInlineCommentIndex(line);
+                    if (commentIdx >= 0)
                     {
-                        item.LineComment = line.Substring(line.IndexOf("#")).Trim();
-                        line = line.Substring(0, line.IndexOf("#")).Trim();
+                        item.LineComment = line.Substring(commentIdx).Trim();
+                        line = line.Substring(0, commentIdx).Trim();
                     }
 
-                    int pos = line.IndexOf("=");
-                    string left = line.Substring(0, pos).Trim().ToLower();
-                    string right = line.Substring(pos + 1).Trim();
+                    int pos = line.IndexOf('=');
+                    if (pos >= 0)
+                    {
+                        string left = line.Substring(0, pos).Trim().TrimStart('-').ToLower();
+                        string right = line.Substring(pos + 1).Trim();
 
-                    if (left == "fs")
-                        left = "fullscreen";
+                        if (left == "fs")
+                            left = "fullscreen";
 
-                    if (left == "loop")
-                        left = "loop-file";
+                        if (left == "loop")
+                            left = "loop-file";
 
-                    item.Name = left;
-                    item.Value = right;
-                    ConfItems.Add(item);
+                        item.Name = left;
+                        item.Value = right;
+                    }
+                    else
+                    {
+                        string flag = line.Trim().TrimStart('-');
+                        if (flag.StartsWith("no-", StringComparison.OrdinalIgnoreCase))
+                        {
+                            item.Name = flag.Substring(3).ToLower();
+                            item.Value = "no";
+                        }
+                        else
+                        {
+                            string left = flag.ToLower();
+                            if (left == "fs") left = "fullscreen";
+                            if (left == "loop") left = "loop-file";
+                            item.Name = left;
+                            item.Value = "yes";
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(item.Name))
+                        ConfItems.Add(item);
                 }
             }
+        }
+
+        static int FindInlineCommentIndex(string line)
+        {
+            bool inSingle = false;
+            bool inDouble = false;
+
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c == '\'' && !inDouble)
+                    inSingle = !inSingle;
+                else if (c == '"' && !inSingle)
+                    inDouble = !inDouble;
+                else if (c == '#' && !inSingle && !inDouble)
+                {
+                    if (i > 0 && char.IsWhiteSpace(line[i - 1]))
+                        return i;
+                }
+            }
+
+            return -1;
         }
 
         string GetContent(string filename)
@@ -283,6 +359,19 @@ namespace mpvnet
             string activeFilter = "";
             string searchText = SearchControl.Text;
 
+            if (searchText == ExclusiveFilterToken)
+            {
+                foreach (UIElement i in MainStackPanel.Children)
+                    if ((i as ISettingControl).SettingBase.File == "mpvnet")
+                        i.Visibility = Visibility.Visible;
+                    else
+                        i.Visibility = Visibility.Collapsed;
+
+                FilterListBox.SelectedItem = null;
+                MainScrollViewer.ScrollToTop();
+                return;
+            }
+
             foreach (string i in FilterStrings)
                 if (searchText == i + ":")
                     activeFilter = i;
@@ -290,7 +379,7 @@ namespace mpvnet
             if (activeFilter == "")
             {
                 foreach (UIElement i in MainStackPanel.Children)
-                    if ((i as ISettingControl).Contains(searchText) && searchText.Length > 1)
+                    if (searchText.Length > 0 && (i as ISettingControl).Contains(searchText))
                         i.Visibility = Visibility.Visible;
                     else
                         i.Visibility = Visibility.Collapsed;
@@ -332,6 +421,6 @@ namespace mpvnet
                 Close();
         }
 
-        void ShowMpvNetSpecific_MouseUp(object sender, MouseButtonEventArgs e) => SearchControl.Text = "mpv.net";
+        void ShowMpvNetSpecific_MouseUp(object sender, MouseButtonEventArgs e) => SearchControl.Text = ExclusiveFilterToken;
     }
 }

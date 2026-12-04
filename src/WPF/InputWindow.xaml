@@ -84,12 +84,12 @@
             x:Name="SearchControl"
             Width="300"
             Margin="0,20,0,20"
-            Grid.ColumnSpan="2" 
             />
 
         <DataGrid
             Name="DataGrid"
             Grid.Row="1"
+            CanUserAddRows="False"
             CommandManager.PreviewCanExecute="DataGrid_PreviewCanExecute"
             AutoGenerateColumns="False"
             ColumnHeaderStyle="{StaticResource HeaderStyle}"
@@ -108,9 +108,9 @@
             </DataGrid.Resources>
             
             <DataGrid.Columns>
-                <DataGridTextColumn Header="Menu" Binding="{Binding Path}"/>
+                <DataGridTextColumn x:Name="MenuColumn" Header="Menu" Binding="{Binding Path}"/>
                 
-                <DataGridTemplateColumn Header="Input">
+                <DataGridTemplateColumn x:Name="InputColumn" Header="Input">
                     <DataGridTemplateColumn.CellTemplate>
                         <DataTemplate>
                             <Button MinHeight="20" Click="ButtonClick">
@@ -120,7 +120,7 @@
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
 
-                <DataGridTextColumn Header="Command" Binding="{Binding Command}" MaxWidth="330" />
+                <DataGridTextColumn x:Name="CommandColumn" Header="Command" Binding="{Binding Command}" MaxWidth="330" />
             </DataGrid.Columns>
         </DataGrid>
     </Grid>

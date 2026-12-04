@@ -33,6 +33,7 @@ namespace mpvnet
             SearchControl.SearchTextBox.PreviewKeyDown += SearchTextBox_PreviewKeyDown;
             SearchControl.SearchTextBox.TextChanged += SearchTextBox_TextChanged;
             SearchControl.HideClearButton = true;
+            SearchControl.HintText = I18n._("Search");
 
             if (Environment.OSVersion.Version < new Version(10, 0))
                 MainBorder.CornerRadius = new CornerRadius(0);
@@ -95,10 +96,13 @@ namespace mpvnet
                 if (item.CommandItem.Alias.ContainsEx(filter))
                     return true;
 
-                if (filter.Length == 1)
-                    return item.CommandItem.Input.ToLower().Replace("ctrl+", "")
-                                                           .Replace("shift+", "")
-                                                           .Replace("alt+", "") == filter.ToLower();
+                if (filter.Length == 1 && filter[0] < 128)
+                {
+                    if (item.CommandItem.Input.ToLower().Replace("ctrl+", "")
+                                                        .Replace("shift+", "")
+                                                        .Replace("alt+", "") == filter)
+                        return true;
+                }
                 
                 if (item.CommandItem.Command.ToLower().Contains(filter))
                     return true;
@@ -142,6 +146,9 @@ namespace mpvnet
 
         public void AdjustHeight()
         {
+            if (MainForm.Instance == null || MainForm.Instance.CommandPaletteHost == null)
+                return;
+
             double actualHeight = SearchControl.ActualHeight + MainListView.ActualHeight + 5 + 16;
             int dpi = Native.GetDPI(MainForm.Instance.Handle);
             MainForm.Instance.CommandPaletteHost.Height = (int)(actualHeight / 96.0 * dpi);

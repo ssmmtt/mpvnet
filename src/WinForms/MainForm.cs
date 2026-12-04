@@ -1,6 +1,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.Linq;
@@ -27,12 +28,12 @@ namespace mpvnet
         public Dictionary<string, WpfControls.MenuItem> MenuItemDuplicate = new Dictionary<string, WpfControls.MenuItem>();
 
         new WpfControls.ContextMenu ContextMenu { get; set; }
-        AutoResetEvent MenuAutoResetEvent { get; } = new AutoResetEvent(false);
+        static readonly Stopwatch Clock = Stopwatch.StartNew();
         Point LastCursorPosition;
         Taskbar Taskbar;
 
-        int LastCursorChanged;
-        int LastCycleFullscreen;
+        long LastCursorChanged;
+        long LastCycleFullscreen;
         int TaskbarButtonCreatedMessage;
 
         bool WasMaximized;
@@ -124,7 +125,10 @@ namespace mpvnet
 
         void Core_MoveWindow(string direction)
         {
-            BeginInvoke(new Action(() => {
+            App.InvokeOnMainThread(() => {
+                if (_closing || IsDisposed)
+                    return;
+
                 Screen screen = Screen.FromControl(this);
                 Rectangle workingArea = GetWorkingArea(Handle, screen.WorkingArea);
 
@@ -134,20 +138,20 @@ namespace mpvnet
                         Left = workingArea.Left;
                         break;
                     case "top":
-                        Top = 0;
+                        Top = workingArea.Top;
                         break;
                     case "right":
-                        Left = workingArea.Width - Width + workingArea.Left;
+                        Left = workingArea.Right - Width;
                         break;
                     case "bottom":
-                        Top = workingArea.Height - Height;
+                        Top = workingArea.Bottom - Height;
                         break;
                     case "center":
-                        Left = (screen.Bounds.Width - Width) / 2;
-                        Top = (screen.Bounds.Height - Height) / 2;
+                        Left = screen.Bounds.X + (screen.Bounds.Width - Width) / 2;
+                        Top = screen.Bounds.Y + (screen.Bounds.Height - Height) / 2;
                         break;
                 }
-            }));
+            });
         }
 
         void Core_PlaylistPosChanged(int pos)
@@ -193,13 +197,13 @@ namespace mpvnet
         }
 
         void Core_ScaleWindow(float scale) {
-            BeginInvoke(new Action(() => {
-                if (_closing || _openRevealPending)
+            App.InvokeOnMainThread(() => {
+                if (_closing || _openRevealPending || scale <= 0)
                     return;
 
                 int w, h;
 
-                if (KeepSize())
+                if (KeepSize() || Core.VideoSize.Width <= 0 || Core.VideoSize.Height <= 0)
                 {
                     w = (int)(ClientSize.Width * scale);
                     h = (int)(ClientSize.Height * scale);
@@ -211,13 +215,14 @@ namespace mpvnet
                 }
 
                 SetSize(w, h, Screen.FromControl(this), false);
-            }));
+            });
         }
 
         void Core_WindowScaleNET(float scale)
         {
-            BeginInvoke(new Action(() => {
-                if (_closing || _openRevealPending)
+            App.InvokeOnMainThread(() => {
+                if (_closing || _openRevealPending || scale <= 0 ||
+                    Core.VideoSize.Width <= 0 || Core.VideoSize.Height <= 0)
                     return;
 
                 SetSize(
@@ -225,12 +230,12 @@ namespace mpvnet
                     (int)Math.Ceiling(Core.VideoSize.Height * scale),
                     Screen.FromControl(this), true);
                 Core.Command($"show-text \"window-scale {scale.ToString(CultureInfo.InvariantCulture)}\"");
-            }));
+            });
         }
 
         void Core_WindowScaleMpv(double scale)
         {
-            if (!Core.Shown || _closing || _openRevealPending)
+            if (!Core.Shown || _closing || _openRevealPending || scale <= 0)
                 return;
 
             // video layout is owned by SetFormPosAndSize; mpv window-scale would
@@ -238,18 +243,26 @@ namespace mpvnet
             if (App.StartSize == "video")
                 return;
 
-            BeginInvoke(new Action(() => {
-                if (_closing || _openRevealPending || App.StartSize == "video")
+            App.InvokeOnMainThread(() => {
+                if (_closing || _openRevealPending || App.StartSize == "video" ||
+                    Core.VideoSize.Width <= 0 || Core.VideoSize.Height <= 0)
                     return;
 
                 SetSize(
                     (int)(Core.VideoSize.Width * scale),
                     (int)Math.Ceiling(Core.VideoSize.Height * scale),
                     Screen.FromControl(this), true);
-            }));
+            });
         }
 
-        void Core_Shutdown() => BeginInvoke(new Action(() => Close()));
+        void Core_Shutdown()
+        {
+            if (!_closing && !IsDisposed && IsHandleCreated)
+                App.InvokeOnMainThread(() => {
+                    if (!_closing && !IsDisposed)
+                        Close();
+                });
+        }
 
         void CM_Popup(object sender, EventArgs e) => CursorHelp.Show();
 
@@ -422,7 +435,7 @@ namespace mpvnet
 
                 foreach (Chapter chapter in Core.GetChapters())
                 {
-                    var chapterMenuItem = new WpfControls.MenuItem() { Header = chapter.Title };
+                    var chapterMenuItem = new WpfControls.MenuItem() { Header = (chapter.Title ?? "").Replace("_", "__") };
                     chapterMenuItem.InputGestureText = chapter.TimeDisplay;
                     chapterMenuItem.Click += (sender, args) => Core.CommandV("seek", chapter.Time.ToString(CultureInfo.InvariantCulture), "absolute");
                     chaptersMenuItem.Items.Add(chapterMenuItem);
@@ -435,19 +448,18 @@ namespace mpvnet
             {
                 recentMenuItem.Items.Clear();
 
-                foreach (string path in App.Settings.RecentFiles)
+                foreach (string path in App.GetRecentFilesSnapshot())
                 {
                     var file = App.GetTitleAndPath(path);
-                    var mi = MenuHelp.Add(recentMenuItem.Items, file.Title.ShortPath(100));
-
-                    if (mi != null)
-                        mi.Click += (sender, args) =>
-                            Core.LoadFiles(new[] { file.Path }, true, ModifierKeys.HasFlag(Keys.Control));
+                    var mi = new WpfControls.MenuItem() { Header = file.Title.ShortPath(100).Replace("_", "__") };
+                    mi.Click += (sender, args) =>
+                        Core.LoadFiles(new[] { file.Path }, true, ModifierKeys.HasFlag(Keys.Control));
+                    recentMenuItem.Items.Add(mi);
                 }
 
                 recentMenuItem.Items.Add(new WpfControls.Separator());
                 var clearMenuItem = new WpfControls.MenuItem() { Header = I18n._("Clear List") };
-                clearMenuItem.Click += (sender, args) => App.Settings.RecentFiles.Clear();
+                clearMenuItem.Click += (sender, args) => App.ClearRecentFiles();
                 recentMenuItem.Items.Add(clearMenuItem);
             }
 
@@ -472,13 +484,11 @@ namespace mpvnet
                     {
                         if (item.Length != TimeSpan.Zero)
                         {
-                            var mi = MenuHelp.Add(titlesMenuItem.Items, $"Title {item.Index + 1}");
-
-                            if (mi != null)
-                            {
-                                mi.InputGestureText = item.Length.ToString();
-                                mi.Click += (sender, args) => Core.SetBluRayTitle(item.Index);
-                            }
+                            var mi = new WpfControls.MenuItem() { Header = $"Title {item.Index + 1}" };
+                            mi.InputGestureText = item.Length.ToString();
+                            int titleIndex = item.Index;
+                            mi.Click += (sender, args) => Core.SetBluRayTitle(titleIndex);
+                            titlesMenuItem.Items.Add(mi);
                         }
                     }
                 }
@@ -494,15 +504,13 @@ namespace mpvnet
                 {
                     if (!profile.StartsWith("extension."))
                     {
-                        var mi = MenuHelp.Add(profilesMenuItem.Items, profile);
-
-                        if (mi != null)
-                        {
-                            mi.Click += (sender, args) => {
-                                Core.CommandV("show-text", profile);
-                                Core.CommandV("apply-profile", profile);
-                            };
-                        }
+                        string profileName = profile;
+                        var mi = new WpfControls.MenuItem() { Header = profileName.Replace("_", "__") };
+                        mi.Click += (sender, args) => {
+                            Core.CommandV("show-text", profileName);
+                            Core.CommandV("apply-profile", profileName);
+                        };
+                        profilesMenuItem.Items.Add(mi);
                     }
                 }
             }
@@ -516,7 +524,8 @@ namespace mpvnet
             {
                 if (item is WpfControls.MenuItem mi)
                 {
-                    if (mi.Header.ToString().StartsWithEx(text) && mi.Header.ToString().TrimEx() == text)
+                    string header = mi.Header?.ToString()?.Replace("__", "_");
+                    if (header != null && header.Trim() == text)
                         return mi;
 
                     if (mi.Items.Count > 0)
@@ -641,6 +650,9 @@ namespace mpvnet
 
         void SetSize(int width, int height, Screen screen, bool checkAutofit = true)
         {
+            if (width <= 0 || height <= 0)
+                return;
+
             Rectangle workingArea = GetWorkingArea(Handle, screen.WorkingArea);
 
             int maxHeight = workingArea.Height - (Height - ClientSize.Height) - 2;
@@ -751,7 +763,7 @@ namespace mpvnet
 
         public void CycleFullscreen(bool enabled)
         {
-            LastCycleFullscreen = Environment.TickCount;
+            LastCycleFullscreen = Clock.ElapsedMilliseconds;
             Core.Fullscreen = enabled;
 
             if (enabled)
@@ -774,22 +786,12 @@ namespace mpvnet
             {
                 if (WindowState == FormWindowState.Maximized && FormBorderStyle == FormBorderStyle.None)
                 {
-                    if (WasMaximized)
+                    WindowState = FormWindowState.Normal;
+                    FormBorderStyle = Core.Border ? FormBorderStyle.Sizable : FormBorderStyle.None;
+
+                    if (WasMaximized && Core.Border)
                         WindowState = FormWindowState.Maximized;
-                    else
-                    {
-                        WindowState = FormWindowState.Normal;
-                        
-                        if (!Core.WasInitialSizeSet)
-                            SetFormPosAndSize();
-                    }
-
-                    if (Core.Border)
-                        FormBorderStyle = FormBorderStyle.Sizable;
-                    else
-                        FormBorderStyle = FormBorderStyle.None;
-
-                    if (!KeepSize())
+                    else if (!Core.WasInitialSizeSet || !KeepSize())
                         SetFormPosAndSize();
                 }
             }
@@ -869,13 +871,11 @@ namespace mpvnet
                         MenuItemDuplicate[tempItem.Path] = menuItem;
                         menuItem.Click += (sender, args) => {
                             try {
-                                App.RunTask(() => {
-                                    MenuAutoResetEvent.WaitOne();
-                                    System.Windows.Application.Current.Dispatcher.Invoke(
-                                        DispatcherPriority.Background, new Action(delegate { }));
-                                    if (!string.IsNullOrEmpty(tempItem.Command))
-                                        Core.Command(tempItem.Command);                
-                                });
+                                System.Windows.Application.Current.Dispatcher.BeginInvoke(
+                                    DispatcherPriority.Background, new Action(() => {
+                                        if (!string.IsNullOrEmpty(tempItem.Command))
+                                            App.RunTask(() => Core.Command(tempItem.Command));
+                                    }));
                             }
                             catch (Exception ex) {
                                 Msg.ShowException(ex);
@@ -918,15 +918,7 @@ namespace mpvnet
             }
 
             if (!string.IsNullOrEmpty(path) && path != @"bd://" && path != @"dvd://")
-            {
-                if (App.Settings.RecentFiles.Contains(path))
-                    App.Settings.RecentFiles.Remove(path);
-
-                App.Settings.RecentFiles.Insert(0, path);
-
-                while (App.Settings.RecentFiles.Count > App.RecentCount)
-                    App.Settings.RecentFiles.RemoveAt(App.RecentCount);
-            }
+                App.AddRecentFile(path);
 
         }
 
@@ -1059,22 +1051,43 @@ namespace mpvnet
             {
                 case 0x100: // WM_KEYDOWN
                 case 0x101: // WM_KEYUP
-                case 0x104: // WM_SYSKEYDOWN
-                case 0x105: // WM_SYSKEYUP
+                    if (m.Msg == 0x100 && (int)m.WParam == 0x1B /* VK_ESCAPE */ &&
+                        ModifierKeys == Keys.None && (IsFullscreen || Core.Fullscreen))
+                    {
+                        if (mpvWindowHandle == IntPtr.Zero)
+                            mpvWindowHandle = FindWindowEx(Handle, IntPtr.Zero, "mpv", null);
+
+                        if (mpvWindowHandle == IntPtr.Zero)
+                        {
+                            Core.SetPropertyBool("fullscreen", false);
+                            CycleFullscreen(false);
+                            m.Result = IntPtr.Zero;
+                            return;
+                        }
+                    }
                     if (App.HoldSpeedRight > 1 && App.HoldSpeedVk > 0 && (int)m.WParam == App.HoldSpeedVk)
                     {
-                        bool isDown = m.Msg == 0x100 || m.Msg == 0x104;
+                        bool isDown = m.Msg == 0x100;
                         if (isDown)
                         {
-                            bool isRepeat = (m.LParam.ToInt64() & (1L << 30)) != 0;
-                            HoldSpeed.OnKeyDown(isRepeat);
+                            if (ModifierKeys == Keys.None || HoldSpeed.IsPressed)
+                            {
+                                bool isRepeat = (m.LParam.ToInt64() & (1L << 30)) != 0;
+                                HoldSpeed.OnKeyDown(isRepeat);
+                                m.Result = IntPtr.Zero;
+                                return;
+                            }
                         }
-                        else
+                        else if (HoldSpeed.IsPressed)
+                        {
                             HoldSpeed.OnKeyUp();
-
-                        m.Result = IntPtr.Zero;
-                        return;
+                            m.Result = IntPtr.Zero;
+                            return;
+                        }
                     }
+                    goto case 0x201;
+                case 0x104: // WM_SYSKEYDOWN
+                case 0x105: // WM_SYSKEYUP
                     goto case 0x201;
                 case 0x201: // WM_LBUTTONDOWN
                 case 0x202: // WM_LBUTTONUP
@@ -1112,7 +1125,7 @@ namespace mpvnet
                     GlobalHotkey.Execute(m.WParam.ToInt32());
                     break;
                 case 0x200: // WM_MOUSEMOVE
-                    if (Environment.TickCount - LastCycleFullscreen > 500)
+                    if (Clock.ElapsedMilliseconds - LastCycleFullscreen > 500)
                     {
                         Point pos = PointToClient(Cursor.Position);
                         Core.Command($"mouse {pos.X} {pos.Y}");
@@ -1167,22 +1180,25 @@ namespace mpvnet
                 case 0x4A: // WM_COPYDATA
                     {
                         var copyData = (COPYDATASTRUCT)m.GetLParam(typeof(COPYDATASTRUCT));
-                        string[] args = copyData.lpData.Split('\n');
-                        string mode = args[0];
-                        args = args.Skip(1).ToArray();
-
-                        switch (mode)
+                        if (!string.IsNullOrEmpty(copyData.lpData))
                         {
-                            case "single":
-                                Core.LoadFiles(args, true, ModifierKeys.HasFlag(Keys.Control));
-                                break;
-                            case "queue":
-                                foreach (string file in args)
-                                    Core.CommandV("loadfile", file, "append");
-                                break;
-                            case "command":
-                                Core.Command(args[0]);
-                                break;
+                            string[] args = copyData.lpData.Split('\n');
+                            string mode = args[0];
+                            args = args.Skip(1).ToArray();
+
+                            switch (mode)
+                            {
+                                case "single":
+                                    Core.LoadFiles(args, true, ModifierKeys.HasFlag(Keys.Control));
+                                    break;
+                                case "queue":
+                                    Core.LoadFiles(args, false, true);
+                                    break;
+                                case "command":
+                                    if (args.Length > 0 && !string.IsNullOrWhiteSpace(args[0]))
+                                        Core.Command(args[0]);
+                                    break;
+                            }
                         }
 
                         Activate();
@@ -1201,8 +1217,9 @@ namespace mpvnet
                         const int HTBOTTOMLEFT = 16;
                         const int HTBOTTOMRIGHT = 17;
 
-                        int x = (short)(m.LParam.ToInt32() & 0xFFFF); // LoWord
-                        int y = (short)(m.LParam.ToInt32() >> 16);    // HiWord
+                        int lp = unchecked((int)m.LParam.ToInt64());
+                        int x = (short)(lp & 0xFFFF); // LoWord
+                        int y = (short)(lp >> 16);    // HiWord
 
                         Point pt = PointToClient(new Point(x, y));
                         Size cs = ClientSize;
@@ -1253,15 +1270,16 @@ namespace mpvnet
 
         void CursorTimer_Tick(object sender, EventArgs e)
         {
+            long now = Clock.ElapsedMilliseconds;
             if (CursorHelp.IsPosDifferent(LastCursorPosition))
             {
                 LastCursorPosition = MousePosition;
-                LastCursorChanged = Environment.TickCount;
+                LastCursorChanged = now;
             }
-            else if (((Environment.TickCount - LastCursorChanged > 1500 &&
-                !IsMouseInOSC()) || Environment.TickCount - LastCursorChanged > 5000) &&
+            else if (((now - LastCursorChanged > 1500 &&
+                !IsMouseInOSC()) || now - LastCursorChanged > 5000) &&
                 ClientRectangle.Contains(PointToClient(MousePosition)) &&
-                ActiveForm == this && !ContextMenu.IsVisible && !IsCommandPaletteVissible())
+                ActiveForm == this && (ContextMenu == null || !ContextMenu.IsVisible) && !IsCommandPaletteVissible())
 
                 CursorHelp.Hide();
         }
@@ -1270,8 +1288,19 @@ namespace mpvnet
 
         void UpdateProgressBar()
         {
-            if (Core.TaskbarProgress && Taskbar != null)
-                Taskbar.SetValue(Core.GetPropertyDouble("time-pos", false), Core.Duration.TotalSeconds);
+            if (_closing || IsDisposed || !Core.TaskbarProgress || Taskbar == null)
+                return;
+
+            if (InvokeRequired)
+            {
+                App.InvokeOnMainThread(UpdateProgressBar);
+                return;
+            }
+
+            if (_closing || IsDisposed || Taskbar == null)
+                return;
+
+            Taskbar.SetValue(Core.GetPropertyDouble("time-pos", false), Core.Duration.TotalSeconds);
         }
 
         void PropChangeOnTop(bool value) => BeginInvoke(new Action(() => TopMost = value));
@@ -1341,13 +1370,22 @@ namespace mpvnet
 
         void Core_Pause()
         {
-            if (Taskbar != null && Core.TaskbarProgress)
+            if (_closing || IsDisposed || !Core.TaskbarProgress || Taskbar == null)
+                return;
+
+            if (InvokeRequired)
             {
-                if (Core.Paused)
-                    Taskbar.SetState(TaskbarStates.Paused);
-                else
-                    Taskbar.SetState(TaskbarStates.Normal);
+                App.InvokeOnMainThread(Core_Pause);
+                return;
             }
+
+            if (_closing || IsDisposed || Taskbar == null)
+                return;
+
+            if (Core.Paused)
+                Taskbar.SetState(TaskbarStates.Paused);
+            else
+                Taskbar.SetState(TaskbarStates.Normal);
         }
 
         protected override void OnLoad(EventArgs e)
@@ -1356,7 +1394,7 @@ namespace mpvnet
             // Short wait only — long WaitOne on UI thread looks like "未响应".
             if (Core.GPUAPI != "vulkan")
                 Core.VideoSizeAutoResetEvent.WaitOne(Math.Min(App.StartThreshold, 400));
-            LastCycleFullscreen = Environment.TickCount;
+            LastCycleFullscreen = Clock.ElapsedMilliseconds;
             SetFormPosAndSize();
 
             if (Core.VideoSize.Width > 0 && Core.VideoSize.Height > 0)
@@ -1400,7 +1438,6 @@ namespace mpvnet
             MessageBoxEx.MessageBackground = Theme.Current.GetBrush("background");
             MessageBoxEx.ButtonBackground  = Theme.Current.GetBrush("highlight");
             ContextMenu = new WpfControls.ContextMenu();
-            ContextMenu.Closed += ContextMenu_Closed;
             ContextMenu.UseLayoutRounding = true;
             BuildMenu();
             System.Windows.Application.Current.ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
@@ -1415,11 +1452,6 @@ namespace mpvnet
             if (Core.PlaylistPos == -1)
                 Core.ShowLogo();
             ResumeLastPlayback.MaybeStart();
-        }
-
-        void ContextMenu_Closed(object sender, System.Windows.RoutedEventArgs e)
-        {
-            MenuAutoResetEvent.Set();
         }
 
         protected override void OnResize(EventArgs e)
@@ -1459,6 +1491,10 @@ namespace mpvnet
             // Persist user anchor before quit; ignore later size/scale/logo callbacks.
             _closing = true;
             Core.Shown = false;
+            CursorTimer.Stop();
+            ProgressTimer.Stop();
+            HoldSpeed.Reset();
+            GlobalHotkey.UnregisterGlobalHotkeys();
             PersistWindowSettings();
 
             // Hide before mpv tears down the VO — otherwise a blank/white small
@@ -1487,7 +1523,8 @@ namespace mpvnet
                 PostMessage(Handle, 0xA1 /* WM_NCLBUTTONDOWN */, HTCAPTION, IntPtr.Zero);
             }
 
-            if (Width - e.Location.X < 10 && e.Location.Y < 10)
+            if (e.Button == MouseButtons.Left && (!Core.Border || IsFullscreen) &&
+                ClientSize.Width - e.Location.X < 10 && e.Location.Y < 10)
                 Core.CommandV("quit");
         }
 
@@ -1518,7 +1555,14 @@ namespace mpvnet
         protected override void OnLostFocus(EventArgs e)
         {
             base.OnLostFocus(e);
+            HoldSpeed.Reset();
             CursorHelp.Show();
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            HoldSpeed.Reset();
         }
 
         protected override void OnKeyDown(KeyEventArgs e)

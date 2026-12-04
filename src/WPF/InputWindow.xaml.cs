@@ -21,6 +21,11 @@ namespace mpvnet
         {
             InitializeComponent();
             DataContext = this;
+            Title = I18n._("Input Editor");
+            SearchControl.HintText = I18n._("Type ? to get help.");
+            MenuColumn.Header = I18n._("Menu");
+            InputColumn.Header = I18n._("Input");
+            CommandColumn.Header = I18n._("Command");
             InitialInputConfContent = GetInputConfContent();
             SearchControl.SearchTextBox.TextChanged += SearchTextBox_TextChanged;
             DataGrid.SelectionMode = DataGridSelectionMode.Single;
@@ -59,12 +64,11 @@ namespace mpvnet
             if (searchText == "" || searchText == "?")
                 return true;
 
-            if (searchText.Length == 1)
-                return item.Input.ToLower().Replace("ctrl+", "").Replace("shift+", "").Replace("alt+", "") == searchText.ToLower();
-            else if (searchText.StartsWith("i ") || searchText.StartsWith("i:") || searchText.Length == 1)
+            if (searchText.Length == 1 && searchText[0] < 128)
+                return item.Input.ToLower().Replace("ctrl+", "").Replace("shift+", "").Replace("alt+", "") == searchText;
+            else if (searchText.StartsWith("i ") || searchText.StartsWith("i:"))
             {
-                if (searchText.Length > 1)
-                    searchText = searchText.Substring(2).Trim();
+                searchText = searchText.Substring(2).Trim();
 
                 if (searchText.Length < 3)
                     return item.Input.ToLower().Replace("ctrl+", "").Replace("shift+", "").Replace("alt+", "").Contains(searchText);
@@ -95,55 +99,68 @@ namespace mpvnet
             w.Owner = this;
             w.InputItem = item;
             w.ShowDialog();
-
-            var items = new Dictionary<string, CommandItem>();
-
-            foreach (CommandItem i in CommandItem.Items)
-                items[i.Input] = i;
         }
 
         void Window_Loaded(object sender, RoutedEventArgs e) => Keyboard.Focus(SearchControl.SearchTextBox);
 
         string GetInputConfContent()
         {
-            string text = null;
+            var sb = new System.Text.StringBuilder();
+            string headerLines = Properties.Resources.input_conf.Replace("\r\n", "\n").Replace('\r', '\n');
 
-            foreach (string line in Properties.Resources.input_conf.Split(new[] { "\r\n" }, StringSplitOptions.None))
+            foreach (string line in headerLines.Split('\n'))
             {
                 string test = line.Trim();
 
-                if (test == "" || test.StartsWith("#"))
-                    text += test + BR;
+                if (test == "")
+                    continue;
+                if (test.StartsWith("#"))
+                    sb.AppendLine(test);
+                else
+                    break;
             }
 
-            text = BR + text.Trim() + BR2;
+            string header = sb.ToString().Trim();
+            var output = new System.Text.StringBuilder();
+            if (!string.IsNullOrEmpty(header))
+            {
+                output.Append(BR).Append(header).Append(BR2);
+            }
 
             foreach (CommandItem item in CommandItem.Items)
             {
-                string input = item.Input == "" ? "_" : item.Input;
+                string input = string.IsNullOrEmpty(item.Input) ? "_" : item.Input;
                 string line = input.PadRight(10);
 
-                if (item.Command.Trim() == "")
+                if (string.IsNullOrWhiteSpace(item.Command))
                     line += " ignore";
                 else
                     line += " " + item.Command.Trim();
 
-                if (item.Path.Trim() != "")
-                    line = line.PadRight(40) + " #menu: " + item.Path;
+                if (!string.IsNullOrWhiteSpace(item.Path))
+                    line = line.PadRight(40) + " #menu: " + item.Path.Trim();
 
-                text += line + BR;
+                output.Append(line).Append(BR);
             }
 
-            return text;
+            return output.ToString();
         }
 
         void Window_Closed(object sender, EventArgs e)
         {
-            if (InitialInputConfContent == GetInputConfContent())
+            string current = GetInputConfContent();
+            if (InitialInputConfContent == current)
                 return;
 
-            File.WriteAllText(Core.InputConfPath, GetInputConfContent());
-            Msg.ShowInfo("Changes will be available on next startup.");
+            try
+            {
+                File.WriteAllText(Core.InputConfPath, current);
+                Msg.ShowInfo(I18n._("Changes will be available on next startup."));
+            }
+            catch (Exception ex)
+            {
+                App.ShowException(ex);
+            }
         }
 
         void DataGrid_PreviewCanExecute(object sender, CanExecuteRoutedEventArgs e)
@@ -151,8 +168,12 @@ namespace mpvnet
             DataGrid grid = (DataGrid)sender;
 
             if (e.Command == DataGrid.DeleteCommand)
-                if (Msg.ShowQuestion($"Confirm to delete: {(grid.SelectedItem as CommandItem).Input} ({(grid.SelectedItem as CommandItem).Path})") != MessageBoxResult.OK)
+            {
+                CommandItem selected = grid.SelectedItem as CommandItem;
+                if (selected == null ||
+                    Msg.ShowQuestion($"Confirm to delete: {selected.Input} ({selected.Path})") != MessageBoxResult.OK)
                     e.Handled = true;
+            }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
