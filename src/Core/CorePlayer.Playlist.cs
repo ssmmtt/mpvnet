@@ -142,7 +142,6 @@ namespace mpvnet
         }
 
         public DateTime LastLoad;
-        volatile bool _allowAutoLoadFolder = true;
 
         public void LoadFiles(string[] files, bool loadFolder, bool append, bool allowDebounce = true)
         {
@@ -153,7 +152,6 @@ namespace mpvnet
                 append = true;
 
             LastLoad = DateTime.Now;
-            _allowAutoLoadFolder = loadFolder;
 
             for (int i = 0; i < files.Length; i++)
             {
@@ -205,11 +203,25 @@ namespace mpvnet
 
         public string ConvertFilePath(string path)
         {
-            if ((path.Contains(":/") && !path.Contains("://")) || (path.Contains(":\\") && path.Contains("/")))
-                path = path.Replace("/", "\\");
+            if (string.IsNullOrEmpty(path))
+                return "";
 
-            if (!path.Contains(":") && !path.StartsWith("\\\\") && File.Exists(path))
-                path = System.IO.Path.GetFullPath(path);
+            if (IsUrlOrPipePath(path))
+                return path;
+
+            if ((path.Contains(":/") && !path.Contains("://")) ||
+                (path.Contains(":\\") && path.Contains("/")) ||
+                path.StartsWith("//", StringComparison.Ordinal) ||
+                (path.StartsWith(@"\\", StringComparison.Ordinal) && path.Contains("/")))
+            {
+                path = path.Replace('/', '\\');
+            }
+
+            if (System.IO.Path.IsPathRooted(path) || File.Exists(path))
+            {
+                try { path = System.IO.Path.GetFullPath(path); }
+                catch { }
+            }
 
             return path;
         }
@@ -270,38 +282,61 @@ namespace mpvnet
 
         public void LoadFolder()
         {
-            if (!App.AutoLoadFolder || !_allowAutoLoadFolder || Control.ModifierKeys.HasFlag(Keys.Shift))
+            if (!App.AutoLoadFolder || App.Queue || Control.ModifierKeys.HasFlag(Keys.Shift))
                 return;
 
             Thread.Sleep(1000);
 
             lock (LoadFolderLockObject)
             {
-                if (!App.AutoLoadFolder || !_allowAutoLoadFolder)
+                if (!App.AutoLoadFolder || App.Queue)
+                    return;
+
+                if (GetPropertyInt("playlist-count") != 1)
                     return;
 
                 string path = GetPropertyString("path");
 
-                if (string.IsNullOrEmpty(path) || IsRemotePath(path))
+                if (IsUrlOrPipePath(path))
                     return;
 
                 path = ConvertFilePath(path);
 
-                if (!File.Exists(path) || GetPropertyInt("playlist-count") != 1)
+                string dir;
+                List<string> files;
+
+                try
+                {
+                    if (!File.Exists(path))
+                        return;
+
+                    dir = System.IO.Path.GetDirectoryName(path);
+                    if (string.IsNullOrEmpty(dir))
+                        dir = Environment.CurrentDirectory;
+
+                    if (!Directory.Exists(dir))
+                        return;
+
+                    files = GetMediaFiles(Directory.GetFiles(dir)).ToList();
+                }
+                catch
+                {
+                    return;
+                }
+
+                // Re-check after directory scan in case playback changed while listing a slow network share.
+                string currentPath = ConvertFilePath(GetPropertyString("path"));
+                if (!string.Equals(currentPath, path, StringComparison.OrdinalIgnoreCase) ||
+                    GetPropertyInt("playlist-count") != 1)
                     return;
 
-                string dir = System.IO.Path.GetDirectoryName(path);
-                if (string.IsNullOrEmpty(dir))
-                    dir = Environment.CurrentDirectory;
-
-                if (!Directory.Exists(dir))
-                    return;
-
-                List<string> files = GetMediaFiles(Directory.GetFiles(dir)).ToList();
                 files.Sort(new StringLogicalComparer());
                 int index = files.FindIndex(f => string.Equals(f, path, StringComparison.OrdinalIgnoreCase));
                 if (index >= 0)
                     files.RemoveAt(index);
+
+                if (files.Count == 0)
+                    return;
 
                 foreach (string i in files)
                     CommandV("loadfile", i, "append");

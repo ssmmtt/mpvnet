@@ -95,14 +95,18 @@ namespace mpvnet
         public static void ShowInExplorer()
         {
             string path = Core.GetPropertyString("path");
-            if (string.IsNullOrEmpty(path) || CorePlayer.IsRemotePath(path))
+            if (CorePlayer.IsUrlOrPipePath(path))
                 return;
 
             path = Core.ConvertFilePath(path);
-            if (File.Exists(path))
-                ProcessHelp.Execute("explorer.exe", $"/select,\"{path}\"");
-            else if (Directory.Exists(path))
-                ProcessHelp.Execute("explorer.exe", $"\"{path}\"");
+            try
+            {
+                if (File.Exists(path))
+                    ProcessHelp.Execute("explorer.exe", $"/select,\"{path}\"");
+                else if (Directory.Exists(path))
+                    ProcessHelp.Execute("explorer.exe", $"\"{path}\"");
+            }
+            catch { }
         }
 
         public static void ShowTextWithEditor(string name, string text)
@@ -282,14 +286,34 @@ namespace mpvnet
             }
         });
 
+        static string GetInitialDirectoryForCurrentMedia()
+        {
+            string path = Core.GetPropertyString("path");
+            if (CorePlayer.IsUrlOrPipePath(path))
+                return null;
+
+            path = Core.ConvertFilePath(path);
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (string.IsNullOrEmpty(dir))
+                    return null;
+
+                if (CorePlayer.IsRemotePath(path) || Directory.Exists(dir))
+                    return dir;
+            }
+            catch { }
+
+            return null;
+        }
+
         public static void LoadSubtitle() => App.InvokeOnMainThread(() =>
         {
             using (var d = new OpenFileDialog())
             {
-                string path = Core.GetPropertyString("path");
-
-                if (!CorePlayer.IsRemotePath(path) && File.Exists(path))
-                    d.InitialDirectory = Path.GetDirectoryName(path);
+                string dir = GetInitialDirectoryForCurrentMedia();
+                if (!string.IsNullOrEmpty(dir))
+                    d.InitialDirectory = dir;
 
                 d.Multiselect = true;
 
@@ -303,10 +327,9 @@ namespace mpvnet
         {
             using (var d = new OpenFileDialog())
             {
-                string path = Core.GetPropertyString("path");
-
-                if (!CorePlayer.IsRemotePath(path) && File.Exists(path))
-                    d.InitialDirectory = Path.GetDirectoryName(path);
+                string dir = GetInitialDirectoryForCurrentMedia();
+                if (!string.IsNullOrEmpty(dir))
+                    d.InitialDirectory = dir;
 
                 d.Multiselect = true;
 

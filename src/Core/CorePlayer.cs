@@ -1024,15 +1024,22 @@ namespace mpvnet
         
         public void RaiseShowMenu() => ShowMenu?.Invoke();
 
+        public static bool IsUrlOrPipePath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || path == "-")
+                return true;
+
+            return path.Contains("://") ||
+                   path.StartsWith(@"\\.\", StringComparison.Ordinal) ||
+                   path.Contains(@"\\.\pipe\");
+        }
+
         // ponytail: MediaInfo/File.Exists on WebDAV/mapped drives can stall for minutes.
         // Never hold MediaTracksLock during that I/O — UpdateMenu runs on the UI thread and
         // waits on the same lock, which freezes the context menu and Close.
         public static bool IsRemotePath(string path)
         {
-            if (string.IsNullOrEmpty(path))
-                return true;
-
-            if (path.Contains("://") || path.Contains(@"\\.\pipe\"))
+            if (IsUrlOrPipePath(path))
                 return true;
 
             if (path.StartsWith(@"\\"))
