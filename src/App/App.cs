@@ -337,6 +337,7 @@ namespace mpvnet
                 FileHelp.Delete(file);
 
             PowerShell.DisposeAll();
+            mpvnet.Remote.LocalStreamProxy.ShutdownShared();
         }
 
         static Dictionary<string, string> _Conf;

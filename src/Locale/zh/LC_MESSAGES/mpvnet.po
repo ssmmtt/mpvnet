@@ -1456,4 +1456,346 @@ msgstr "更改主题或语言设置后需要重启 mpv.net 才能生效。"
 msgid "Exit Fullscreen"
 msgstr "退出全屏"
 
+msgid "Remote Media Browser"
+msgstr "远程媒体库"
+
+msgid "Remote Media Browser..."
+msgstr "远程媒体库..."
+
+msgid "Open > Remote Media Browser..."
+msgstr "打开 > 远程媒体库..."
+
+msgid "Remote Connections"
+msgstr "远程连接"
+
+msgid "Add"
+msgstr "添加"
+
+msgid "Add Remote Connection"
+msgstr "添加远程连接"
+
+msgid "Edit Remote Connection"
+msgstr "编辑远程连接"
+
+msgid "Connect / Refresh"
+msgstr "连接 / 刷新"
+
+msgid "Edit..."
+msgstr "编辑..."
+
+msgid "Test Connection"
+msgstr "测试连接"
+
+msgid "Testing connection..."
+msgstr "正在测试连接..."
+
+msgid "Connection succeeded!"
+msgstr "连接成功！"
+
+msgid "Connection failed:"
+msgstr "连接失败："
+
+msgid "Connection test cancelled."
+msgstr "已取消连接测试。"
+
+msgid "Delete"
+msgstr "删除"
+
+msgid "Confirm Delete"
+msgstr "确认删除"
+
+msgid "Delete remote connection '{0}'?"
+msgstr "确定要删除远程连接“{0}”吗？"
+
+msgid "Protocol:"
+msgstr "协议："
+
+msgid "Name:"
+msgstr "名称："
+
+msgid "Host:"
+msgstr "主机："
+
+msgid "Host / URL:"
+msgstr "主机 / URL："
+
+msgid "Port:"
+msgstr "端口："
+
+msgid "Share:"
+msgstr "共享名："
+
+msgid "Leave blank to list all shares on the server"
+msgstr "留空时自动列出服务器上的全部共享文件夹"
+
+msgid "Domain:"
+msgstr "域："
+
+msgid "Options:"
+msgstr "选项："
+
+msgid "Ignore TLS certificate errors"
+msgstr "忽略 TLS/HTTPS 证书错误"
+
+msgid "Encryption:"
+msgstr "加密方式："
+
+msgid "None (Plain FTP)"
+msgstr "不加密（明文 FTP）"
+
+msgid "Explicit FTPS (TLS)"
+msgstr "显式 FTPS（AUTH TLS）"
+
+msgid "Implicit FTPS (Port 990)"
+msgstr "隐式 FTPS（端口 990）"
+
+msgid "Encoding:"
+msgstr "字符编码："
+
+msgid "Auto (UTF-8)"
+msgstr "自动（优先 UTF-8）"
+
+msgid "Passive mode (PASV)"
+msgstr "被动模式（PASV）"
+
+msgid "Initial Path:"
+msgstr "初始路径："
+
+msgid "Auth Mode:"
+msgstr "认证方式："
+
+msgid "Password"
+msgstr "密码"
+
+msgid "SSH Private Key"
+msgstr "SSH 私钥"
+
+msgid "Username:"
+msgstr "用户名："
+
+msgid "Password:"
+msgstr "密码："
+
+msgid "Private Key:"
+msgstr "私钥文件："
+
+msgid "Select SSH Private Key"
+msgstr "选择 SSH 私钥文件"
+
+msgid "Passphrase:"
+msgstr "私钥口令："
+
+msgid "Passwords and private keys are AES-256 encrypted in the config folder for easy migration."
+msgstr "密码与私钥将通过 AES-256 加密保存在配置目录中，方便整体迁移。"
+
+msgid "Private key loaded and will be AES-256 encrypted in the config folder."
+msgstr "已读取私钥，保存时将通过 AES-256 加密存入配置目录。"
+
+msgid "Failed to read private key file:"
+msgstr "读取私钥文件失败："
+
+msgid "Private key file not found:"
+msgstr "找不到私钥文件："
+
+msgid "Import File..."
+msgstr "导入文件..."
+
+msgid "Paste"
+msgstr "粘贴"
+
+msgid "Pasted key"
+msgstr "已粘贴私钥"
+
+msgid "Show password"
+msgstr "显示密码"
+
+msgid "Hide password"
+msgstr "隐藏密码"
+
+msgid "Paste SSH private key content here (-----BEGIN ... PRIVATE KEY-----) or import a file."
+msgstr "在此直接粘贴 SSH 私钥内容（-----BEGIN ... PRIVATE KEY-----），或点击上方“导入文件...”。"
+
+msgid "Please paste an SSH private key or import a key file."
+msgstr "请直接粘贴 SSH 私钥内容，或导入私钥文件。"
+
+msgid "Download"
+msgstr "下载"
+
+msgid "Download..."
+msgstr "下载..."
+
+msgid "Download selected files or folders"
+msgstr "下载选中的文件或文件夹"
+
+msgid "Delete selected files or folders (Del)"
+msgstr "删除选中的文件或文件夹 (Del)"
+
+msgid "Save Remote File"
+msgstr "保存远程文件"
+
+msgid "Scanning remote folder:"
+msgstr "正在扫描远程目录："
+
+msgid "Downloading:"
+msgstr "正在下载："
+
+msgid "Download complete:"
+msgstr "下载完成："
+
+msgid "Download complete: {0} files saved to {1}"
+msgstr "下载完成：已保存 {0} 个文件至 {1}"
+
+msgid "Download cancelled."
+msgstr "已取消下载。"
+
+msgid "Download failed:"
+msgstr "下载失败："
+
+msgid "Permanently delete remote file '{0}'? This action cannot be undone."
+msgstr "确定要永久删除远程文件“{0}”吗？此操作无法撤销。"
+
+msgid "Permanently delete remote folder '{0}' and all of its contents? This action cannot be undone."
+msgstr "确定要永久删除远程文件夹“{0}”及其中的全部内容吗？此操作无法撤销。"
+
+msgid "Permanently delete {0} selected remote files? This action cannot be undone."
+msgstr "确定要永久删除选中的 {0} 个远程文件吗？此操作无法撤销。"
+
+msgid "Permanently delete {0} selected remote items (including folders and all their contents)? This action cannot be undone."
+msgstr "确定要永久删除选中的 {0} 个远程项目（包含文件夹及其全部内容）吗？此操作无法撤销。"
+
+msgid "Deleting:"
+msgstr "正在删除："
+
+msgid "Deleted:"
+msgstr "已删除："
+
+msgid "Deleted {0} items."
+msgstr "已删除 {0} 个项目。"
+
+msgid "Delete cancelled."
+msgstr "已取消删除。"
+
+msgid "Delete failed:"
+msgstr "删除失败："
+
+msgid "Host cannot be empty."
+msgstr "主机地址不能为空。"
+
+msgid "Port must be a number between 1 and 65535."
+msgstr "端口必须是 1 到 65535 之间的整数。"
+
+msgid "SFTP requires a username."
+msgstr "SFTP 连接需要填写用户名。"
+
+msgid "Please select an SSH private key file."
+msgstr "请选择 SSH 私钥文件。"
+
+msgid "Save"
+msgstr "保存"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Back"
+msgstr "后退"
+
+msgid "Forward"
+msgstr "前进"
+
+msgid "Parent Folder"
+msgstr "上一级"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Edit Path"
+msgstr "编辑路径"
+
+msgid "Filter files in current folder..."
+msgstr "筛选当前目录中的文件..."
+
+msgid "Media files only"
+msgstr "仅显示媒体文件"
+
+msgid "Auto-load folder"
+msgstr "自动加载同目录"
+
+msgid "Auto-load subtitles"
+msgstr "自动挂载同目录字幕"
+
+msgid "Name"
+msgstr "名称"
+
+msgid "Type"
+msgstr "类型"
+
+msgid "Size"
+msgstr "大小"
+
+msgid "Modified"
+msgstr "修改时间"
+
+msgid "Folder"
+msgstr "文件夹"
+
+msgid "Open Folder"
+msgstr "打开文件夹"
+
+msgid "Add to Playlist"
+msgstr "添加到播放列表"
+
+msgid "Added to playlist:"
+msgstr "已添加到播放列表："
+
+msgid "Load as Subtitle"
+msgstr "加载为外挂字幕"
+
+msgid "Loaded subtitle:"
+msgstr "已加载字幕："
+
+msgid "Copy Path"
+msgstr "复制路径"
+
+msgid "Copied:"
+msgstr "已复制："
+
+msgid "Playing:"
+msgstr "正在播放："
+
+msgid "Playback failed:"
+msgstr "播放失败："
+
+msgid "Ready"
+msgstr "就绪"
+
+msgid "Loading..."
+msgstr "正在加载..."
+
+msgid "Loading directory..."
+msgstr "正在加载目录..."
+
+msgid "Loading cancelled."
+msgstr "已取消加载。"
+
+msgid "Failed to load directory:"
+msgstr "加载目录失败："
+
+msgid "Failed to save connections:"
+msgstr "保存连接配置失败："
+
+msgid "This folder is empty."
+msgstr "当前文件夹为空。"
+
+msgid "No matching media files in this folder."
+msgstr "当前目录没有匹配的媒体文件。"
+
+msgid "No remote connections yet. Click '+ Add' on the left to add SMB, WebDAV, FTP, or SFTP."
+msgstr "尚无远程连接。点击左侧“+ 添加”即可配置 SMB、WebDAV、FTP 或 SFTP。"
+
+msgid "{0} media, {1} folders"
+msgstr "{0} 个媒体，{1} 个文件夹"
+
+msgid "{0} files, {1} folders"
+msgstr "{0} 个文件，{1} 个文件夹"
+
 

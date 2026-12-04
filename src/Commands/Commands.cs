@@ -75,6 +75,7 @@ namespace mpvnet
                 case "show-properties": ShowProperties(); break;
                 case "show-protocols": ShowStrings(mpvHelp.GetProtocols().Split("\r\n".ToCharArray(), StringSplitOptions.RemoveEmptyEntries)); break;
                 case "show-recent": ShowRecent(); break;
+                case "show-remote-browser": RemoteBrowserWindow.ShowOrActivate(); break;
                 case "show-setup-dialog": ShowSetupDialog(); break;
                 case "show-subtitle-tracks": ShowSubtitleTracks(); break;
                 case "show-text":
@@ -535,7 +536,23 @@ namespace mpvnet
                 };
 
                 if (string.IsNullOrEmpty(item.Text))
-                    item.Text = file.FileName();
+                {
+                    if (mpvnet.Remote.LocalStreamProxy.TryResolveSharedDisplayName(file, out string proxyName) &&
+                        !string.IsNullOrEmpty(proxyName))
+                    {
+                        item.Text = proxyName;
+                    }
+                    else
+                    {
+                        string name = file.FileName();
+                        if (!string.IsNullOrEmpty(name) && file.Contains("://") && name.Contains("%"))
+                        {
+                            try { name = Uri.UnescapeDataString(name); }
+                            catch { }
+                        }
+                        item.Text = name;
+                    }
+                }
                 if (string.IsNullOrEmpty(item.Text))
                     item.Text = file;
 

@@ -21,6 +21,12 @@ namespace mpvnet
         public Size WindowSize;
         public string ConfigEditorSearch = "";
         public string Mute = "no";
+        public Rectangle RemoteBrowserBounds;
+        public bool RemoteMediaOnly = true;
+        public bool RemoteAutoLoadFolder = true;
+        public bool RemoteAutoLoadSubtitles = true;
+        public string RemoteLastSourceId = "";
+        public string RemoteLastDownloadDir = "";
     }
 
     class SettingsManager
