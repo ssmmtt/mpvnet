@@ -39,7 +39,7 @@ class Script
             int rating = i.Value;
 
             if (string.IsNullOrEmpty(filepath) || !File.Exists(filepath))
-                return;
+                continue;
 
             string basename = Path.GetFileNameWithoutExtension(filepath);
 

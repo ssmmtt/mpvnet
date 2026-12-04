@@ -29,7 +29,7 @@ class Script
 
             if (WasPlaying)
             {
-                Core.SetPropertyBool("pause", true, true);
+                Core.SetPropertyBool("pause", true);
                 WasPaused = true;
             }
         }
@@ -37,7 +37,7 @@ class Script
         {
             if (WasPaused)
             {
-                Core.SetPropertyBool("pause", false, true);
+                Core.SetPropertyBool("pause", false);
                 WasPaused = false;
             }
         }

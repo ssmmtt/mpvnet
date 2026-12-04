@@ -51,7 +51,7 @@ class Script
                 int newPos = pos == count - 1 ? pos - 1 : pos + 1;
 
                 if (newPos > -1)
-                    Core.SetPropertyNumber("playlist-pos", newPos);
+                    Core.SetPropertyInt("playlist-pos", newPos);
 
                 Core.Command("playlist-remove " + pos);
 

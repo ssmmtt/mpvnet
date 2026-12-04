@@ -52,7 +52,7 @@ namespace RatingExtension // the assembly name must end with 'Extension'!
                 int rating = i.Value;
 
                 if (string.IsNullOrEmpty(filepath) || !File.Exists(filepath))
-                    return;
+                    continue;
 
                 string basename = Path.GetFileNameWithoutExtension(filepath);
 
@@ -75,7 +75,7 @@ namespace RatingExtension // the assembly name must end with 'Extension'!
         //handles keys defined in input.conf
         void ClientMessage(string[] args)
         {
-            if (args[0] != "rate-file")
+            if (args == null || args.Length < 2 || args[0] != "rate-file")
                 return;
 
             if (int.TryParse(args[1], out int rating))
@@ -94,10 +94,9 @@ namespace RatingExtension // the assembly name must end with 'Extension'!
                 }
             }
             else if (args[1] == "about")
-                MessageBox.Show($"This extension writes a rating to the filename of rated videos " +
+                App.ShowInfo($"This extension writes a rating to the filename of rated videos " +
                     "when mpv.net shuts down." + BR2 +
-                    "The input.conf defaults contain key bindings for this extension to set ratings.",
-                    "Rating Extension");
+                    "The input.conf defaults contain key bindings for this extension to set ratings.");
         }
 
         void Delete(int rating)

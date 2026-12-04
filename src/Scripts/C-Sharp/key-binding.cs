@@ -19,10 +19,13 @@ class Script
 
     void ClientMessage(string[] args)
     {
+        if (args == null || args.Length < 2)
+            return;
+
         switch (args[0])
         {
             case "my-message-1":
-                Msg.ShowInfo(args[1]);
+                App.ShowInfo(args[1]);
                 break;
         }
     }
