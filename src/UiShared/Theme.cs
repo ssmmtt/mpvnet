@@ -21,12 +21,51 @@ namespace mpvnet
         public Brush MenuBackground { get; set; }
         public Brush MenuHighlight { get; set; }
 
-        public Brush GetBrush(string key)
+        public Brush GetBrush(string key) => new SolidColorBrush(GetColor(key));
+
+        public Color GetColor(string key)
         {
-            return new SolidColorBrush((Color)ColorConverter.ConvertFromString(Dictionary[key]));
+            if (Dictionary.TryGetValue(key, out string raw))
+            {
+                try
+                {
+                    object parsed = ColorConverter.ConvertFromString(raw);
+                    if (parsed is Color c)
+                        return c;
+                }
+                catch { }
+            }
+
+            if (DefaultThemes != null && DefaultThemes.Count > 0 &&
+                DefaultThemes[0].Dictionary.TryGetValue(key, out string fallback))
+                return (Color)ColorConverter.ConvertFromString(fallback);
+
+            return Colors.Black;
         }
 
-        public Color GetColor(string key) => (Color)ColorConverter.ConvertFromString(Dictionary[key]);
+        static bool IsValidTheme(Theme theme, Theme reference)
+        {
+            foreach (string key in reference.Dictionary.Keys)
+            {
+                if (!theme.Dictionary.TryGetValue(key, out string raw))
+                {
+                    Terminal.WriteError($"Theme '{theme.Name}' misses '{key}'");
+                    return false;
+                }
+
+                try
+                {
+                    ColorConverter.ConvertFromString(raw);
+                }
+                catch
+                {
+                    Terminal.WriteError($"Theme '{theme.Name}' has invalid color '{raw}' for '{key}'");
+                    return false;
+                }
+            }
+
+            return true;
+        }
 
         public static void Init(string customContent, string defaultContent, string activeTheme)
         {
@@ -39,20 +78,8 @@ namespace mpvnet
             {
                 if (theme.Name == activeTheme)
                 {
-                    bool isKeyMissing = false;
-
-                    foreach (string key in DefaultThemes[0].Dictionary.Keys)
-                    {
-                        if (!theme.Dictionary.ContainsKey(key))
-                        {
-                            isKeyMissing = true;
-                            Terminal.WriteError($"Theme '{activeTheme}' misses '{key}'");
-                            break;
-                        }
-                    }
-
-                    if (!isKeyMissing)
-                        Current = theme;                     
+                    if (IsValidTheme(theme, DefaultThemes[0]))
+                        Current = theme;
 
                     break;
                 }
@@ -83,13 +110,16 @@ namespace mpvnet
             {
                 string line = currentLine.Trim();
 
+                if (line.StartsWith("#"))
+                    continue;
+
                 if (line.StartsWith("[") && line.EndsWith("]"))
                     list.Add(theme = new Theme() { Name = line.Substring(1, line.Length - 2).Trim() });
-
-                if (line.Contains("=") && theme != null)
+                else if (line.Contains("=") && theme != null)
                 {
-                    string left = line.Substring(0, line.IndexOf("=")).Trim();
-                    theme.Dictionary[left] = line.Substring(line.IndexOf("=") + 1).Trim();
+                    int eq = line.IndexOf('=');
+                    string left = line.Substring(0, eq).Trim();
+                    theme.Dictionary[left] = line.Substring(eq + 1).Trim();
                 }
             }
 

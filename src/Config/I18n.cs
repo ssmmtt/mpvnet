@@ -28,9 +28,21 @@ namespace mpvnet
                 if (Language == "en")
                     return;
 
-                string poPath = Path.Combine(Folder.Startup, "Locale", Language, "LC_MESSAGES", "mpvnet.po");
+                string baseDir = Folder.Startup;
+                string poPath = Path.Combine(baseDir, "Locale", Language, "LC_MESSAGES", "mpvnet.po");
                 if (!File.Exists(poPath))
-                    poPath = Path.Combine(Folder.Startup, "Locale", Language, "mpvnet.po");
+                    poPath = Path.Combine(baseDir, "Locale", Language, "mpvnet.po");
+
+                if (!File.Exists(poPath))
+                {
+                    string asmDir = Path.GetDirectoryName(typeof(I18n).Assembly.Location);
+                    if (!string.IsNullOrEmpty(asmDir))
+                    {
+                        poPath = Path.Combine(asmDir, "Locale", Language, "LC_MESSAGES", "mpvnet.po");
+                        if (!File.Exists(poPath))
+                            poPath = Path.Combine(asmDir, "Locale", Language, "mpvnet.po");
+                    }
+                }
 
                 if (File.Exists(poPath))
                     LoadPo(poPath);
@@ -50,7 +62,17 @@ namespace mpvnet
             if (preference == "en" || preference == "english")
                 return "en";
 
-            return CultureToLang(new CultureInfo(preference.Replace('_', '-')));
+            try
+            {
+                CultureInfo ci = new CultureInfo(preference.Replace('_', '-'));
+                if ((ci.CultureTypes & CultureTypes.UserCustomCulture) != 0)
+                    return "en";
+                return CultureToLang(ci);
+            }
+            catch (CultureNotFoundException)
+            {
+                return "en";
+            }
         }
 
         static string CultureToLang(CultureInfo culture)
@@ -105,31 +127,41 @@ namespace mpvnet
             string msgstr = null;
             bool inMsgid = false;
             bool inMsgstr = false;
+            bool isFuzzy = false;
 
             void Commit()
             {
-                if (msgid != null && msgstr != null && msgid != "")
+                if (!isFuzzy && msgid != null && msgstr != null && msgid != "")
                     Map[msgid] = msgstr;
                 msgid = null;
                 msgstr = null;
                 inMsgid = false;
                 inMsgstr = false;
+                isFuzzy = false;
             }
 
             foreach (string raw in lines)
             {
                 string line = raw;
 
-                if (line.StartsWith("#") || line.Trim() == "")
+                if (line.StartsWith("#"))
                 {
-                    if (line.Trim() == "")
-                        Commit();
+                    if (line.StartsWith("#,") && line.IndexOf("fuzzy", StringComparison.OrdinalIgnoreCase) >= 0)
+                        isFuzzy = true;
+                    continue;
+                }
+
+                if (line.Trim() == "")
+                {
+                    Commit();
                     continue;
                 }
 
                 if (line.StartsWith("msgid "))
                 {
+                    bool entryFuzzy = isFuzzy;
                     Commit();
+                    isFuzzy = entryFuzzy;
                     msgid = Unquote(line.Substring(6));
                     inMsgid = true;
                     inMsgstr = false;
@@ -157,17 +189,38 @@ namespace mpvnet
             Commit();
         }
 
-        static string Unquote(string s)
+        public static string Unquote(string s)
         {
+            if (string.IsNullOrEmpty(s))
+                return "";
+
             s = s.Trim();
             if (s.Length >= 2 && s[0] == '"' && s[s.Length - 1] == '"')
                 s = s.Substring(1, s.Length - 2);
 
-            return s
-                .Replace("\\n", "\n")
-                .Replace("\\t", "\t")
-                .Replace("\\\"", "\"")
-                .Replace("\\\\", "\\");
+            StringBuilder sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] == '\\' && i + 1 < s.Length)
+                {
+                    char next = s[++i];
+                    switch (next)
+                    {
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        default: sb.Append('\\').Append(next); break;
+                    }
+                }
+                else
+                {
+                    sb.Append(s[i]);
+                }
+            }
+
+            return sb.ToString();
         }
     }
 }

@@ -1,9 +1,11 @@
 ﻿
+using System;
 using System.CodeDom.Compiler;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Windows.Forms;
 
 using Microsoft.CSharp;
 
@@ -13,7 +15,8 @@ namespace mpvnet
 {
     class CSharpScriptHost
     {
-        static List<object> References = new List<object>();
+        static readonly object Sync = new object();
+        static readonly List<object> References = new List<object>();
 
         public static void ExecuteScriptsInFolder(string folder)
         {
@@ -25,8 +28,12 @@ namespace mpvnet
         static void Execute(string file)
         {
             string code = File.ReadAllText(file);
+            string cacheDir = Path.Combine(Core.ConfigFolder, "scripts-cs-cache");
+            if (!Directory.Exists(cacheDir))
+                Directory.CreateDirectory(cacheDir);
+
             string filename = Path.GetFileNameWithoutExtension(file) + " " + StringHelp.GetMD5Hash(code) + "-v6.dll";
-            string outputFile = Path.Combine(Path.GetTempPath(), filename);
+            string outputFile = Path.Combine(cacheDir, filename);
 
             if (!File.Exists(outputFile))
                 Compile(outputFile, file);
@@ -36,7 +43,10 @@ namespace mpvnet
                 object instance = Assembly.LoadFile(outputFile).CreateInstance("Script");
 
                 if (instance != null)
-                    References.Add(instance);
+                {
+                    lock (Sync)
+                        References.Add(instance);
+                }
                 else
                     Terminal.WriteError("Failed to initialize script.", outputFile.FileName());
             }
@@ -44,28 +54,54 @@ namespace mpvnet
 
         public static void Compile(string outputFile, string file)
         {
-            CSharpCodeProvider provider = new CSharpCodeProvider();
-            CompilerParameters parameters = new CompilerParameters();
+            string tempOutput = outputFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
-            string[] dependencies = {
-                Folder.Startup + "mpvnet.exe",
-                "Microsoft.VisualBasic.dll",
-                "System.Core.dll", "System.Data.dll", "System.dll", "System.Drawing.dll", "System.Web.dll",
-                "System.Windows.Forms.dll", "System.Xaml.dll", "System.Xml.dll", "System.Xml.Linq.dll",
-                "WPF\\PresentationCore.dll", "WPF\\PresentationFramework.dll", "WPF\\WindowsBase.dll"
-            };
+            try
+            {
+                using (CSharpCodeProvider provider = new CSharpCodeProvider())
+                {
+                    CompilerParameters parameters = new CompilerParameters();
 
-            foreach (string i in dependencies)
-                parameters.ReferencedAssemblies.Add(i);
+                    string[] dependencies = {
+                        Application.ExecutablePath,
+                        "Microsoft.VisualBasic.dll",
+                        "System.Core.dll", "System.Data.dll", "System.dll", "System.Drawing.dll", "System.Web.dll",
+                        "System.Windows.Forms.dll", "System.Xaml.dll", "System.Xml.dll", "System.Xml.Linq.dll",
+                        "WPF\\PresentationCore.dll", "WPF\\PresentationFramework.dll", "WPF\\WindowsBase.dll"
+                    };
 
-            parameters.OutputAssembly = outputFile;
-            CompilerResults results = provider.CompileAssemblyFromFile(parameters, file);
+                    foreach (string i in dependencies)
+                        parameters.ReferencedAssemblies.Add(i);
 
-            var errors = results.Errors.Cast<CompilerError>().Select(i => "Line Number " +
-                i.Line + "\n" + "Error Number: " + i.ErrorNumber + "\n" + i.ErrorText);
+                    parameters.OutputAssembly = tempOutput;
+                    CompilerResults results = provider.CompileAssemblyFromFile(parameters, file);
 
-            if (errors.Count() > 0)
-                Terminal.WriteError(string.Join(BR2, errors), Path.GetFileName(file));
+                    var errors = results.Errors.Cast<CompilerError>()
+                        .Where(i => !i.IsWarning)
+                        .Select(i => "Line Number " + i.Line + "\nError Number: " + i.ErrorNumber + "\n" + i.ErrorText)
+                        .ToArray();
+
+                    if (errors.Length > 0)
+                    {
+                        Terminal.WriteError(string.Join(BR2, errors), Path.GetFileName(file));
+                        FileHelp.Delete(tempOutput);
+                        return;
+                    }
+                }
+
+                if (File.Exists(tempOutput) && !File.Exists(outputFile))
+                {
+                    try { File.Move(tempOutput, outputFile); }
+                    catch (IOException) { FileHelp.Delete(tempOutput); }
+                }
+                else
+                    FileHelp.Delete(tempOutput);
+            }
+            catch
+            {
+                FileHelp.Delete(tempOutput);
+                throw;
+            }
         }
     }
 }

@@ -21,9 +21,9 @@ namespace mpvnet
         {
             using (MD5 md5 = MD5.Create())
             {
-                byte[] inputBuffer = Encoding.UTF8.GetBytes(txt);
+                byte[] inputBuffer = Encoding.UTF8.GetBytes(txt ?? "");
                 byte[] hashBuffer = md5.ComputeHash(inputBuffer);
-                return BitConverter.ToString(md5.ComputeHash(inputBuffer)).Replace("-", "");
+                return BitConverter.ToString(hashBuffer).Replace("-", "");
             }
         }
     }
@@ -100,15 +100,23 @@ namespace mpvnet
         public static string GetProfiles()
         {
             string json = Core.GetPropertyString("profile-list");
-            var o = json.FromJson<List<Dictionary<string, object>>>().OrderBy(i => i["name"]);
+            var parsed = string.IsNullOrWhiteSpace(json)
+                ? null
+                : json.FromJson<List<Dictionary<string, object>>>();
+
+            if (parsed == null)
+                return "";
+
+            var o = parsed.Where(i => i != null && i.ContainsKey("name")).OrderBy(i => i["name"]);
             StringBuilder sb = new StringBuilder();
 
             foreach (Dictionary<string, object> i in o)
             {
                 sb.Append(i["name"].ToString() + BR2);
 
-                foreach (Dictionary<string, object> i2 in i["options"] as List<object>)
-                    sb.AppendLine("   " + i2["key"] + " = " + i2["value"]);
+                if (i.TryGetValue("options", out object opts) && opts is List<object> optList)
+                    foreach (Dictionary<string, object> i2 in optList.OfType<Dictionary<string, object>>())
+                        sb.AppendLine("   " + i2["key"] + " = " + i2["value"]);
 
                 sb.Append(BR);
             }
@@ -119,11 +127,18 @@ namespace mpvnet
         public static string GetDecoders()
         {           
             string json = Core.GetPropertyString("decoder-list");
-            var o = json.FromJson<List<Dictionary<string, object>>>().OrderBy(i => i["codec"]);
+            var parsed = string.IsNullOrWhiteSpace(json)
+                ? null
+                : json.FromJson<List<Dictionary<string, object>>>();
+
+            if (parsed == null)
+                return "";
+
+            var o = parsed.Where(i => i != null && i.ContainsKey("codec")).OrderBy(i => i["codec"]);
             StringBuilder sb = new StringBuilder();
 
             foreach (Dictionary<string, object> i in o)
-                sb.AppendLine(i["codec"] + " - " + i["description"]);
+                sb.AppendLine(i["codec"] + " - " + (i.ContainsKey("description") ? i["description"] : ""));
 
             return sb.ToString();
         }
@@ -184,7 +199,7 @@ namespace mpvnet
         public static object GetValue(string path, string name, object defaultValue = null)
         {
             using (RegistryKey regKey = GetRootKey(path).OpenSubKey(path.Substring(5)))
-                return regKey == null ? null : regKey.GetValue(name, defaultValue);
+                return regKey == null ? defaultValue : regKey.GetValue(name, defaultValue);
         }
 
         public static void RemoveKey(string path)

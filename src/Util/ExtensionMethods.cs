@@ -61,6 +61,9 @@ public static class ConvertStringExtension
 
     public static float ToFloat(this string instance)
     {
+        if (string.IsNullOrWhiteSpace(instance))
+            return 0f;
+
         float.TryParse(instance.Replace(",", "."), NumberStyles.Float,
             CultureInfo.InvariantCulture, out float result);
 
@@ -77,15 +80,19 @@ public static class PathStringExtension
         if (string.IsNullOrEmpty(filepath))
             return "";
 
-        char[] chars = filepath.ToCharArray();
+        int end = filepath.Length;
+        int queryIdx = filepath.IndexOfAny(new[] { '?', '#' });
+        if (queryIdx >= 0)
+            end = queryIdx;
 
-        for (int x = filepath.Length - 1; x >= 0; x--)
+        for (int x = end - 1; x >= 0; x--)
         {
-            if (chars[x] == Path.DirectorySeparatorChar)
+            char c = filepath[x];
+            if (c == Path.DirectorySeparatorChar || c == Path.AltDirectorySeparatorChar)
                 return "";
 
-            if (chars[x] == '.')
-                return filepath.Substring(x + (includeDot ? 0 : 1)).ToLowerInvariant();
+            if (c == '.')
+                return filepath.Substring(x + (includeDot ? 0 : 1), end - x - (includeDot ? 0 : 1)).ToLowerInvariant();
         }
 
         return "";
@@ -114,7 +121,7 @@ public static class PathStringExtension
         if (string.IsNullOrEmpty(instance))
             return "";
 
-        if (instance.Length > maxLength && instance.Substring(1, 2) == ":\\")
+        if (instance.Length > maxLength && instance.Length >= 3 && instance.Substring(1, 2) == ":\\")
             instance = instance.Substring(0, 3) + "...\\" + instance.FileName();
 
         return instance;

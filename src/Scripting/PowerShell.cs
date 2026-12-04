@@ -10,7 +10,7 @@ using static mpvnet.Global;
 
 namespace mpvnet
 {
-    public class PowerShell
+    public class PowerShell : IDisposable
     {
         public Runspace Runspace { get; set; }
         public Pipeline Pipeline { get; set; }
@@ -24,7 +24,43 @@ namespace mpvnet
         public List<KeyValuePair<string, ScriptBlock>> EventHandlers = new List<KeyValuePair<string, ScriptBlock>>();
         public List<KeyValuePair<string, ScriptBlock>> PropChangedHandlers = new List<KeyValuePair<string, ScriptBlock>>();
 
+        readonly HashSet<string> _registeredEvents = new HashSet<string>();
+        readonly HashSet<string> _observedProps = new HashSet<string>();
+
         public static List<PowerShell> References { get; } = new List<PowerShell>();
+
+        public static void DisposeAll()
+        {
+            List<PowerShell> snapshot;
+            lock (References)
+            {
+                snapshot = new List<PowerShell>(References);
+                References.Clear();
+            }
+
+            foreach (PowerShell ps in snapshot)
+            {
+                try { ps.Dispose(); }
+                catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Pipeline != null)
+            {
+                try { Pipeline.Dispose(); }
+                catch { }
+                Pipeline = null;
+            }
+
+            if (Runspace != null)
+            {
+                try { Runspace.Dispose(); }
+                catch { }
+                Runspace = null;
+            }
+        }
 
         public object Invoke() => Invoke(null, null);
 
@@ -63,25 +99,28 @@ namespace mpvnet
             }
             catch (RuntimeException e)
             {
-                string message = e.Message + BR + BR + e.ErrorRecord.ScriptStackTrace.Replace(
+                string stackTrace = e.ErrorRecord?.ScriptStackTrace ?? "";
+                string message = e.Message + BR + BR + stackTrace.Replace(
                     " <ScriptBlock>, <No file>", "") + BR + BR + Module + BR;
 
                 throw new PowerShellException(message);
             }
-            catch (Exception e)
+            catch
             {
-                throw e;
+                throw;
             }        
         }
 
         public static string InvokeAndReturnString(string code, string varName, object varValue)
         {
-            PowerShell ps = new PowerShell() { Print = false };
-            ps.Scripts.Add(code);
-            string ret = string.Join(Environment.NewLine, (ps.Invoke(varName, varValue)
-                as IEnumerable<object>).Select(item => item.ToString())).ToString();
-            ps.Runspace.Dispose();
-            return ret;
+            using (PowerShell ps = new PowerShell() { Print = false })
+            {
+                ps.Scripts.Add(code);
+                var result = ps.Invoke(varName, varValue) as IEnumerable<object>;
+                return result == null
+                    ? ""
+                    : string.Join(Environment.NewLine, result.Select(item => item?.ToString() ?? ""));
+            }
         }
 
         public void Output_DataReady(object sender, EventArgs e)
@@ -133,29 +172,33 @@ namespace mpvnet
         {
             PropChangedHandlers.Add(new KeyValuePair<string, ScriptBlock>(name, sb));
 
+            if (!_observedProps.Add(name))
+                return;
+
             switch (type)
             {
                 case "bool": case "boolean":
-                    Core.ObservePropertyBool(name, value => App.RunTask(() => PropertyChanged.Invoke(name, value)));
+                    Core.ObservePropertyBool(name, value => App.RunTask(() => PropertyChanged?.Invoke(name, value)));
                     break;
 
                 case "string":
-                    Core.ObservePropertyString(name, value => App.RunTask(() => PropertyChanged.Invoke(name, value)));
+                    Core.ObservePropertyString(name, value => App.RunTask(() => PropertyChanged?.Invoke(name, value)));
                     break;
 
                 case "int": case "integer":
-                    Core.ObservePropertyInt(name, value => App.RunTask(() => PropertyChanged.Invoke(name, value)));
+                    Core.ObservePropertyInt(name, value => App.RunTask(() => PropertyChanged?.Invoke(name, value)));
                     break;
 
                 case "float": case "double":
-                    Core.ObservePropertyDouble(name, value => App.RunTask(() => PropertyChanged.Invoke(name, value)));
+                    Core.ObservePropertyDouble(name, value => App.RunTask(() => PropertyChanged?.Invoke(name, value)));
                     break;
 
                 case "nil": case "none": case "native":
-                    Core.ObserveProperty(name, () => App.RunTask(() => PropertyChanged.Invoke(name, null)));
+                    Core.ObserveProperty(name, () => App.RunTask(() => PropertyChanged?.Invoke(name, null)));
                     break;
 
                 default:
+                    _observedProps.Remove(name);
                     App.ShowError("Invalid Type, valid types are: bool or boolean, string, int or integer, float or double, nil or none or native");
                     break;
             }
@@ -165,58 +208,61 @@ namespace mpvnet
         {
             EventHandlers.Add(new KeyValuePair<string, ScriptBlock>(name, sb));
 
+            if (!_registeredEvents.Add(name))
+                return;
+
             switch (name)
             {
                 case "log-message":
-                    Core.LogMessageAsync += (level, msg) => Event.Invoke("log-message", new object[] { level, msg });
+                    Core.LogMessageAsync += (level, msg) => Event?.Invoke("log-message", new object[] { level, msg });
                     break;
 
                 case "end-file":
-                    Core.EndFileAsync += reason => Event.Invoke("end-file", new object[] { reason });
+                    Core.EndFileAsync += reason => Event?.Invoke("end-file", new object[] { reason });
                     break;
 
                 case "client-message":
-                    Core.ClientMessageAsync += args => Event.Invoke("client-message", args);
+                    Core.ClientMessageAsync += args => Event?.Invoke("client-message", args);
                     break;
 
                 case "shutdown":
-                    Core.Shutdown += () => Event.Invoke("shutdown", null);
+                    Core.Shutdown += () => Event?.Invoke("shutdown", null);
                     break;
 
                 case "get-property-reply":
-                    Core.GetPropertyReplyAsync += () => Event.Invoke("get-property-reply", null);
+                    Core.GetPropertyReplyAsync += () => Event?.Invoke("get-property-reply", null);
                     break;
 
                 case "set-property-reply":
-                    Core.SetPropertyReplyAsync += () => Event.Invoke("set-property-reply", null);
+                    Core.SetPropertyReplyAsync += () => Event?.Invoke("set-property-reply", null);
                     break;
 
                 case "command-reply":
-                    Core.CommandReplyAsync += () => Event.Invoke("command-reply", null);
+                    Core.CommandReplyAsync += () => Event?.Invoke("command-reply", null);
                     break;
 
                 case "start-file":
-                    Core.StartFileAsync += () => Event.Invoke("start-file", null);
+                    Core.StartFileAsync += () => Event?.Invoke("start-file", null);
                     break;
 
                 case "file-loaded":
-                    Core.FileLoadedAsync += () => Event.Invoke("file-loaded", null);
+                    Core.FileLoadedAsync += () => Event?.Invoke("file-loaded", null);
                     break;
 
                 case "video-reconfig":
-                    Core.VideoReconfigAsync += () => Event.Invoke("video-reconfig", null);
+                    Core.VideoReconfigAsync += () => Event?.Invoke("video-reconfig", null);
                     break;
 
                 case "audio-reconfig":
-                    Core.AudioReconfigAsync += () => Event.Invoke("audio-reconfig", null);
+                    Core.AudioReconfigAsync += () => Event?.Invoke("audio-reconfig", null);
                     break;
 
                 case "seek":
-                    Core.SeekAsync += () => Event.Invoke("seek", null);
+                    Core.SeekAsync += () => Event?.Invoke("seek", null);
                     break;
 
                 case "playback-restart":
-                    Core.PlaybackRestartAsync += () => Event.Invoke("playback-restart", null);
+                    Core.PlaybackRestartAsync += () => Event?.Invoke("playback-restart", null);
                     break;
             }
         }

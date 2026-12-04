@@ -6,6 +6,7 @@ namespace mpvnet
 {
     public static class Terminal
     {
+        static readonly object Sync = new object();
         static int Padding { get; } = 60;
 
         public static void WriteError(object obj, string module = "mpv.net")
@@ -28,22 +29,35 @@ namespace mpvnet
             if (!string.IsNullOrEmpty(module))
                 module = "[" + module + "] ";
 
-            if (useDefaultColor)
-                Console.ResetColor();
-            else
-                Console.ForegroundColor = color;
-
             value = module + value;
 
             if (value.Length < Padding)
                 value = value.PadRight(Padding);
 
-            if (color == ConsoleColor.Red || color == ConsoleColor.DarkRed)
-                Console.Error.WriteLine(value);
-            else
-                Console.WriteLine(value);
+            lock (Sync)
+            {
+                try
+                {
+                    if (useDefaultColor)
+                        Console.ResetColor();
+                    else
+                        Console.ForegroundColor = color;
+                }
+                catch { }
 
-            Console.ResetColor();
+                try
+                {
+                    if (color == ConsoleColor.Red || color == ConsoleColor.DarkRed)
+                        Console.Error.WriteLine(value);
+                    else
+                        Console.WriteLine(value);
+                }
+                catch { }
+
+                try { Console.ResetColor(); }
+                catch { }
+            }
+
             Trace.WriteLine(obj);
         }
     }

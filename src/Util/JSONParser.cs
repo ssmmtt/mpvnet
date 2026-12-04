@@ -19,6 +19,9 @@ namespace mpvnet
 
         public static T FromJson<T>(this string json)
         {
+            if (string.IsNullOrWhiteSpace(json))
+                return default(T);
+
             // Initialize, if needed, the ThreadStatic variables
             if (propertyInfoCache == null)
                 propertyInfoCache = new Dictionary<Type, Dictionary<string, PropertyInfo>>();
@@ -51,8 +54,12 @@ namespace mpvnet
                 stringBuilder.Append(c);
             }
 
+            if (stringBuilder.Length == 0)
+                return default(T);
+
             //Parse the thing!
-            return (T)ParseValue(typeof(T), stringBuilder.ToString());
+            object val = ParseValue(typeof(T), stringBuilder.ToString());
+            return val == null ? default(T) : (T)val;
         }
 
         static int AppendUntilStringEnd(bool appendEscapeCharacter, int startIdx, string json)
@@ -65,8 +72,11 @@ namespace mpvnet
                 {
                     if (appendEscapeCharacter)
                         stringBuilder.Append(json[i]);
-                    stringBuilder.Append(json[i + 1]);
-                    i++;//Skip next character as it is escaped
+                    if (i + 1 < json.Length)
+                    {
+                        stringBuilder.Append(json[i + 1]);
+                        i++;//Skip next character as it is escaped
+                    }
                 }
                 else if (json[i] == '"')
                 {
@@ -128,43 +138,11 @@ namespace mpvnet
 
         internal static object ParseValue(Type type, string json)
         {
+            if (string.IsNullOrEmpty(json))
+                return null;
+
             if (type == typeof(string))
-            {
-                if (json.Length <= 2)
-                    return string.Empty;
-
-                StringBuilder parseStringBuilder = new StringBuilder(json.Length);
-             
-                for (int i = 1; i < json.Length - 1; ++i)
-                {
-                    if (json[i] == '\\' && i + 1 < json.Length - 1)
-                    {
-                        int j = "\"\\nrtbf/".IndexOf(json[i + 1]);
-                  
-                        if (j >= 0)
-                        {
-                            parseStringBuilder.Append("\"\\\n\r\t\b\f/"[j]);
-                            ++i;
-                            continue;
-                        }
-                        if (json[i + 1] == 'u' && i + 5 < json.Length - 1)
-                        {
-                            uint c = 0;
-                       
-                            if (uint.TryParse(json.Substring(i + 2, 4), System.Globalization.NumberStyles.AllowHexSpecifier, null, out c))
-                            {
-                                parseStringBuilder.Append((char)c);
-                                i += 5;
-                                continue;
-                            }
-                        }
-                    }
-
-                    parseStringBuilder.Append(json[i]);
-                }
-
-                return parseStringBuilder.ToString();
-            }
+                return UnescapeJsonString(json);
 
             if (type.IsPrimitive)
             {
@@ -252,7 +230,10 @@ namespace mpvnet
                 List<string> elems = Split(json);
 
                 if (elems.Count % 2 != 0)
+                {
+                    splitArrayPool.Push(elems);
                     return null;
+                }
 
                 var dictionary = (IDictionary)type.GetConstructor(new Type[] { typeof(int) }).Invoke(new object[] { elems.Count / 2 });
            
@@ -260,11 +241,12 @@ namespace mpvnet
                 {
                     if (elems[i].Length <= 2)
                         continue;
-                    string keyValue = elems[i].Substring(1, elems[i].Length - 2);
+                    string keyValue = UnescapeJsonString(elems[i]);
                     object val = ParseValue(valueType, elems[i + 1]);
                     dictionary[keyValue] = val;
                 }
 
+                splitArrayPool.Push(elems);
                 return dictionary;
             }
 
@@ -277,6 +259,42 @@ namespace mpvnet
             return null;
         }
 
+        static string UnescapeJsonString(string json)
+        {
+            if (json == null || json.Length <= 2)
+                return string.Empty;
+
+            StringBuilder parseStringBuilder = new StringBuilder(json.Length);
+
+            for (int i = 1; i < json.Length - 1; ++i)
+            {
+                if (json[i] == '\\' && i + 1 < json.Length - 1)
+                {
+                    int j = "\"\\nrtbf/".IndexOf(json[i + 1]);
+
+                    if (j >= 0)
+                    {
+                        parseStringBuilder.Append("\"\\\n\r\t\b\f/"[j]);
+                        ++i;
+                        continue;
+                    }
+                    if (json[i + 1] == 'u' && i + 5 < json.Length - 1)
+                    {
+                        if (uint.TryParse(json.Substring(i + 2, 4), System.Globalization.NumberStyles.AllowHexSpecifier, null, out uint c))
+                        {
+                            parseStringBuilder.Append((char)c);
+                            i += 5;
+                            continue;
+                        }
+                    }
+                }
+
+                parseStringBuilder.Append(json[i]);
+            }
+
+            return parseStringBuilder.ToString();
+        }
+
         static object ParseAnonymousValue(string json)
         {
             if (json.Length == 0)
@@ -287,13 +305,17 @@ namespace mpvnet
                 List<string> elems = Split(json);
 
                 if (elems.Count % 2 != 0)
+                {
+                    splitArrayPool.Push(elems);
                     return null;
+                }
 
                 var dict = new Dictionary<string, object>(elems.Count / 2);
          
                 for (int i = 0; i < elems.Count; i += 2)
-                    dict[elems[i].Substring(1, elems[i].Length - 2)] = ParseAnonymousValue(elems[i + 1]);
+                    dict[UnescapeJsonString(elems[i])] = ParseAnonymousValue(elems[i + 1]);
 
+                splitArrayPool.Push(elems);
                 return dict;
             }
 
@@ -305,14 +327,12 @@ namespace mpvnet
                 for (int i = 0; i < items.Count; i++)
                     finalList.Add(ParseAnonymousValue(items[i]));
 
+                splitArrayPool.Push(items);
                 return finalList;
             }
 
             if (json[0] == '"' && json[json.Length - 1] == '"')
-            {
-                string str = json.Substring(1, json.Length - 2);
-                return str.Replace("\\", string.Empty);
-            }
+                return UnescapeJsonString(json);
 
             if (char.IsDigit(json[0]) || json[0] == '-')
             {
@@ -375,7 +395,10 @@ namespace mpvnet
             List<string> elems = Split(json);
       
             if (elems.Count % 2 != 0)
+            {
+                splitArrayPool.Push(elems);
                 return instance;
+            }
 
             Dictionary<string, FieldInfo> nameToField;
             Dictionary<string, PropertyInfo> nameToProperty;
@@ -409,6 +432,7 @@ namespace mpvnet
                     propertyInfo.SetValue(instance, ParseValue(propertyInfo.PropertyType, value), null);
             }
 
+            splitArrayPool.Push(elems);
             return instance;
         }
     }

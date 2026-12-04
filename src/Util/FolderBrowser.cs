@@ -81,7 +81,7 @@ namespace mpvnet
 
             public static ShowDialogResult Show(IntPtr ownerHandle, string initialDirectory)
             {
-                var openFileDialog = new OpenFileDialog
+                using (var openFileDialog = new OpenFileDialog
                 {
                     AddExtension = false,
                     CheckFileExists = false,
@@ -89,27 +89,28 @@ namespace mpvnet
                     Filter = foldersFilter,
                     InitialDirectory = initialDirectory,
                     Multiselect = false,
-                };
-
-                var iFileDialog = createVistaDialogMethodInfo.Invoke(openFileDialog, new object[] { });
-                onBeforeVistaDialogMethodInfo.Invoke(openFileDialog, new[] { iFileDialog });
-                setOptionsMethodInfo.Invoke(iFileDialog, new object[] { (uint)getOptionsMethodInfo.Invoke(openFileDialog, new object[] { }) | fosPickFoldersBitFlag });
-                var adviseParametersWithOutputConnectionToken = new[] { vistaDialogEventsConstructorInfo.Invoke(new object[] { openFileDialog }), 0U };
-                adviseMethodInfo.Invoke(iFileDialog, adviseParametersWithOutputConnectionToken);
-
-                try
+                })
                 {
-                    int retVal = (int)showMethodInfo.Invoke(iFileDialog, new object[] { ownerHandle });
+                    var iFileDialog = createVistaDialogMethodInfo.Invoke(openFileDialog, new object[] { });
+                    onBeforeVistaDialogMethodInfo.Invoke(openFileDialog, new[] { iFileDialog });
+                    setOptionsMethodInfo.Invoke(iFileDialog, new object[] { (uint)getOptionsMethodInfo.Invoke(openFileDialog, new object[] { }) | fosPickFoldersBitFlag });
+                    var adviseParametersWithOutputConnectionToken = new[] { vistaDialogEventsConstructorInfo.Invoke(new object[] { openFileDialog }), 0U };
+                    adviseMethodInfo.Invoke(iFileDialog, adviseParametersWithOutputConnectionToken);
 
-                    return new ShowDialogResult
+                    try
                     {
-                        Result = retVal == 0,
-                        FileName = openFileDialog.FileName
-                    };
-                }
-                finally
-                {
-                    unAdviseMethodInfo.Invoke(iFileDialog, new[] { adviseParametersWithOutputConnectionToken[1] });
+                        int retVal = (int)showMethodInfo.Invoke(iFileDialog, new object[] { ownerHandle });
+
+                        return new ShowDialogResult
+                        {
+                            Result = retVal == 0,
+                            FileName = openFileDialog.FileName
+                        };
+                    }
+                    finally
+                    {
+                        unAdviseMethodInfo.Invoke(iFileDialog, new[] { adviseParametersWithOutputConnectionToken[1] });
+                    }
                 }
             }
         }

@@ -84,7 +84,8 @@ namespace mpvnet
             {
                 foreach (string i in protocols)
                 {
-                    RegistryHelp.SetValue($@"HKCR\{i}", $"{i.ToUpper()} Protocol", "");
+                    RegistryHelp.SetValue($@"HKCR\{i}", null, $"URL:{i.ToUpper()} Protocol");
+                    RegistryHelp.SetValue($@"HKCR\{i}", "URL Protocol", "");
                     RegistryHelp.SetValue($@"HKCR\{i}\shell\open\command", null, $"\"{ExePath}\" \"%1\"");
                 }
 
@@ -99,18 +100,26 @@ namespace mpvnet
 
                 foreach (string ext in extensions)
                 {
-                    RegistryHelp.SetValue(@"HKCR\Applications\" + ExeFilename + @"\SupportedTypes", "." + ext, "");
-                    RegistryHelp.SetValue(@"HKCR\" + "." + ext, null, ExeFilenameNoExt + "." + ext);
-                    RegistryHelp.SetValue(@"HKCR\" + "." + ext + @"\OpenWithProgIDs", ExeFilenameNoExt + "." + ext, "");
-                    RegistryHelp.SetValue(@"HKCR\" + "." + ext, "PerceivedType", perceivedType);
-                    RegistryHelp.SetValue(@"HKCR\" + ExeFilenameNoExt + "." + ext + @"\shell\open\command", null, $"\"{ExePath}\" \"%1\"");
-                    RegistryHelp.SetValue(@"HKLM\SOFTWARE\Clients\Media\mpv.net\Capabilities\FileAssociations", "." + ext, ExeFilenameNoExt + "." + ext);
+                    if (string.IsNullOrWhiteSpace(ext))
+                        continue;
+
+                    string cleanExt = ext.Trim().TrimStart('.');
+                    RegistryHelp.SetValue(@"HKCR\Applications\" + ExeFilename + @"\SupportedTypes", "." + cleanExt, "");
+                    RegistryHelp.SetValue(@"HKCR\" + "." + cleanExt, null, ExeFilenameNoExt + "." + cleanExt);
+                    RegistryHelp.SetValue(@"HKCR\" + "." + cleanExt + @"\OpenWithProgIDs", ExeFilenameNoExt + "." + cleanExt, "");
+                    RegistryHelp.SetValue(@"HKCR\" + "." + cleanExt, "PerceivedType", perceivedType);
+                    RegistryHelp.SetValue(@"HKCR\" + ExeFilenameNoExt + "." + cleanExt + @"\shell\open\command", null, $"\"{ExePath}\" \"%1\"");
+                    RegistryHelp.SetValue(@"HKLM\SOFTWARE\Clients\Media\mpv.net\Capabilities\FileAssociations", "." + cleanExt, ExeFilenameNoExt + "." + cleanExt);
                 }
             }
             else
             {
                 foreach (string i in protocols)
-                    RegistryHelp.RemoveKey($@"HKCR\{i}");
+                {
+                    object cmd = RegistryHelp.GetValue($@"HKCR\{i}\shell\open\command", null, null);
+                    if (cmd is string cmdStr && cmdStr.IndexOf(ExeFilename, StringComparison.OrdinalIgnoreCase) >= 0)
+                        RegistryHelp.RemoveKey($@"HKCR\{i}");
+                }
 
                 RegistryHelp.RemoveKey(@"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\" + ExeFilename);
                 RegistryHelp.RemoveKey(@"HKCR\Applications\" + ExeFilename);
@@ -122,11 +131,14 @@ namespace mpvnet
 
                 foreach (string id in Registry.ClassesRoot.GetSubKeyNames())
                 {
-                    if (id.StartsWith(ExeFilenameNoExt + "."))
-                        Registry.ClassesRoot.DeleteSubKeyTree(id);
+                    if (id.StartsWith(ExeFilenameNoExt + ".", StringComparison.OrdinalIgnoreCase))
+                        RegistryHelp.RemoveKey(@"HKCR\" + id);
 
-                    RegistryHelp.RemoveValue($@"HKCR\Software\Classes\{id}\OpenWithProgIDs", ExeFilenameNoExt + id);
-                    RegistryHelp.RemoveValue($@"HKLM\Software\Classes\{id}\OpenWithProgIDs", ExeFilenameNoExt + id);
+                    if (id.StartsWith("."))
+                    {
+                        RegistryHelp.RemoveValue($@"HKCU\Software\Classes\{id}\OpenWithProgIDs", ExeFilenameNoExt + id);
+                        RegistryHelp.RemoveValue($@"HKLM\Software\Classes\{id}\OpenWithProgIDs", ExeFilenameNoExt + id);
+                    }
                 }
             }
         }
@@ -200,16 +212,17 @@ namespace mpvnet
                     if (val.StartsWith("#"))
                         continue;
 
-                    if (!val.Contains(" "))
+                    int sep = val.IndexOfAny(new[] { ' ', '\t' });
+                    if (sep < 0)
                         continue;
 
                     CommandItem item = new CommandItem();
-                    item.Input = val.Substring(0, val.IndexOf(" "));
+                    item.Input = val.Substring(0, sep);
 
                     if (item.Input == "_")
                         item.Input = "";
 
-                    val = val.Substring(val.IndexOf(" ") + 1);
+                    val = val.Substring(sep + 1);
 
                     if (val.Contains("#menu:"))
                     {
@@ -302,10 +315,12 @@ namespace mpvnet
             get {
                 if (_TimeDisplay == null)
                 {
-                    _TimeDisplay = TimeSpan.FromSeconds(Time).ToString();
-
-                    if (_TimeDisplay.ContainsEx("."))
-                        _TimeDisplay = _TimeDisplay.Substring(0, _TimeDisplay.LastIndexOf("."));
+                    double seconds = (double.IsNaN(Time) || double.IsInfinity(Time) || Time < 0) ? 0 : Time;
+                    TimeSpan ts = TimeSpan.FromSeconds(seconds);
+                    int totalHours = (int)ts.TotalHours;
+                    _TimeDisplay = totalHours > 0
+                        ? $"{totalHours:00}:{ts.Minutes:00}:{ts.Seconds:00}"
+                        : $"{ts.Minutes:00}:{ts.Seconds:00}";
                 }
 
                 return _TimeDisplay;
