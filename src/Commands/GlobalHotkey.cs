@@ -9,14 +9,15 @@ using static mpvnet.Global;
 
 namespace mpvnet
 {
-    class GlobalHotkey
+    public class GlobalHotkey
     {
-        public static Dictionary<int, string> Bindings { get; set; }
+        public static Dictionary<int, string> Bindings { get; } = new Dictionary<int, string>();
         static int ID;
         static IntPtr HWND;
 
         public static void RegisterGlobalHotkeys(IntPtr hwnd)
         {
+            UnregisterGlobalHotkeys();
             HWND = hwnd;
             string path = Core.ConfigFolder + "global-input.conf";
 
@@ -32,6 +33,18 @@ namespace mpvnet
 
                 ProcessGlobalHotkeyLine(line);
             }
+        }
+
+        public static void UnregisterGlobalHotkeys()
+        {
+            if (HWND != IntPtr.Zero)
+            {
+                foreach (int id in Bindings.Keys)
+                    UnregisterHotKey(HWND, id);
+            }
+
+            Bindings.Clear();
+            ID = 0;
         }
 
         static void ProcessGlobalHotkeyLine(string line)
@@ -57,6 +70,11 @@ namespace mpvnet
             if (key.Length == 1)
             {
                 short result = VkKeyScanEx(key[0], GetKeyboardLayout(0));
+                if (result == -1)
+                {
+                    Terminal.WriteError(line + ": unable to map key to virtual key\n", "global-input.conf");
+                    return;
+                }
 
                 int hi = result >> 8;
                 int lo = result & 0xFF;
@@ -70,23 +88,22 @@ namespace mpvnet
             else
                 vk = mpv_to_VK(key);
 
-            if (Bindings == null)
-                Bindings = new Dictionary<int, string>();
-
             if (vk > 0)
             {
-                Bindings[ID] = command.Trim();
-                bool success = RegisterHotKey(HWND, ID++, mod, vk);
+                int id = ID++;
+                bool success = RegisterHotKey(HWND, id, mod, vk);
 
-                if (!success)
+                if (success)
+                    Bindings[id] = command.Trim();
+                else
                     Terminal.WriteError(line + ": " + new Win32Exception().Message + "\n", "global-input.conf");
             }
         }
 
         public static void Execute(int id)
         {
-            if (Bindings.ContainsKey(id))
-                Core.Command(Bindings[id]);
+            if (Bindings.TryGetValue(id, out string cmd))
+                Core.Command(cmd);
         }
 
         /// <summary>mpv key name or single char → Win32 VK. 0 if unknown.</summary>
@@ -103,8 +120,11 @@ namespace mpvnet
             if (key.Length == 1)
             {
                 short result = VkKeyScanEx(key[0], GetKeyboardLayout(0));
+                if (result == -1)
+                    return 0;
+
                 int lo = result & 0xFF;
-                return lo > 0 ? lo : 0;
+                return lo > 0 && lo < 0xFF ? lo : 0;
             }
 
             return mpv_to_VK(key);
@@ -195,6 +215,9 @@ namespace mpvnet
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool RegisterHotKey(IntPtr hWnd, int id, KeyModifiers fsModifiers, int vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
         [Flags]
         enum KeyModifiers

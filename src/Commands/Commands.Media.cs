@@ -142,17 +142,18 @@ namespace mpvnet
 
                 List<CommandPaletteItem> items = new List<CommandPaletteItem>();
 
-                foreach (MediaTrack i in tracks)
+                for (int idx = 0; idx < tracks.Length; idx++)
                 {
-                    MediaTrack track = i;
+                    MediaTrack track = tracks[idx];
+                    int displayIndex = idx + 1;
 
                     CommandPaletteItem item = new CommandPaletteItem()
                     {
                         Text = track.Text,
                         Action = () => {
                             Core.CommandV("set", "aid", track.ID.ToString());
-                            Core.CommandV("show-text", track.ID + "/" + tracks.Length + ": " +
-                                tracks[track.ID - 1].Text.Substring(3), "5000");
+                            Core.CommandV("show-text", displayIndex + "/" + tracks.Length + ": " +
+                                StripTrackPrefix(track.Text), "5000");
                         }
                     };
 

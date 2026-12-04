@@ -34,8 +34,6 @@ namespace mpvnet
         public static void ShowSpeedOsd()
         {
             double speed = Math.Round(Core.GetPropertyDouble("speed") * 100) / 100;
-            if (Math.Abs(Core.GetPropertyDouble("speed") - speed) > 0.0001)
-                Core.SetPropertyDouble("speed", speed);
             Core.CommandV("show-text", FormatSpeedOsd(speed), OsdDurationArg());
         }
 
@@ -44,10 +42,7 @@ namespace mpvnet
             if (!double.TryParse(delta, NumberStyles.Float, CultureInfo.InvariantCulture, out double d))
                 return;
 
-            double speed = Core.GetPropertyDouble("speed") + d;
-            if (speed < 0.01)
-                speed = 0.01;
-
+            double speed = SpeedPersistence.Clamp(Core.GetPropertyDouble("speed") + d);
             speed = Math.Round(speed * 100) / 100;
             Core.SetPropertyDouble("speed", speed);
             Core.CommandV("show-text", FormatSpeedOsd(speed), OsdDurationArg());

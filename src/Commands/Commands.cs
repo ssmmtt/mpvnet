@@ -23,31 +23,39 @@ namespace mpvnet
     {
         public static void Execute(string id, string[] args)
         {
+            args = args ?? new string[0];
+
             switch (id)
             {
-                case "add-speed": AddSpeed(args[0]); break;
+                case "add-speed": if (args.Length > 0) AddSpeed(args[0]); break;
                 case "show-speed": ShowSpeedOsd(); break;
                 case "cycle-audio": CycleAudio(); break;
                 case "cycle-subtitles": CycleSubtitles(); break;
                 case "load-audio": LoadAudio(); break;
                 case "load-sub": LoadSubtitle(); break;
-                case "move-window": MoveWindow(args[0]); break;
+                case "move-window": if (args.Length > 0) MoveWindow(args[0]); break;
                 case "open-clipboard": OpenFromClipboard(); break;
                 case "open-conf-folder": ProcessHelp.ShellExecute(Core.ConfigFolder); break;
                 case "open-files": OpenFiles(args); break;
                 case "open-optical-media": Open_DVD_Or_BD_Folder(); break;
                 case "play-pause": PlayPause(); break;
-                case "playlist-add": PlaylistAdd(Convert.ToInt32(args[0])); break;
+                case "playlist-add":
+                    if (args.Length > 0 && int.TryParse(args[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int delta))
+                        PlaylistAdd(delta);
+                    break;
                 case "playlist-first": PlaylistFirst(); break;
                 case "playlist-last": PlaylistLast(); break;
                 case "playlist-random": PlaylistRandom(); break;
                 case "quick-bookmark": QuickBookmark(); break;
-                case "reg-file-assoc": RegisterFileAssociations(args[0]); break;
-                case "scale-window": ScaleWindow(float.Parse(args[0], CultureInfo.InvariantCulture)); break;
+                case "reg-file-assoc": if (args.Length > 0) RegisterFileAssociations(args[0]); break;
+                case "scale-window":
+                    if (args.Length > 0 && float.TryParse(args[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float factor))
+                        ScaleWindow(factor);
+                    break;
                 case "select-profile": SelectProfile(); break;
-                case "shell-execute": ProcessHelp.ShellExecute(args[0]); break;
+                case "shell-execute": if (args.Length > 0) ProcessHelp.ShellExecute(args[0]); break;
                 case "show-about": ShowDialog(typeof(AboutWindow)); break;
-                case "show-audio-devices": Msg.ShowInfo(Core.GetPropertyOsdString("audio-device-list")); break;
+                case "show-audio-devices": App.ShowInfo(Core.GetPropertyOsdString("audio-device-list")); break;
                 case "show-audio-tracks": ShowAudioTracks(); break;
                 case "show-chapters": ShowChapters(); break;
                 case "show-command-palette": ShowCommandPalette(); break;
@@ -55,40 +63,53 @@ namespace mpvnet
                 case "show-conf-editor": ShowDialog(typeof(ConfWindow)); break;
                 case "show-decoders": ShowStrings(mpvHelp.GetDecoders().Split("\r\n".ToCharArray(), StringSplitOptions.RemoveEmptyEntries)); break;
                 case "show-demuxers": ShowStrings(mpvHelp.GetDemuxers().Split("\r\n".ToCharArray(), StringSplitOptions.RemoveEmptyEntries)); break;
+                case "show-in-explorer": ShowInExplorer(); break;
                 case "show-info": ShowInfo(); break;
                 case "show-input-editor": ShowDialog(typeof(InputWindow)); break;
                 case "show-keys": ShowStrings(Core.GetPropertyString("input-key-list").Split(',')); break;
                 case "show-media-info": ShowMediaInfo(args); break;
                 case "show-menu": ShowMenu(); break;
                 case "show-playlist": ShowPlaylist(); break;
-                case "show-profiles": Msg.ShowInfo(mpvHelp.GetProfiles()); break;
+                case "show-profiles": App.ShowInfo(mpvHelp.GetProfiles()); break;
                 case "show-progress": ShowProgress(); break;
                 case "show-properties": ShowProperties(); break;
                 case "show-protocols": ShowStrings(mpvHelp.GetProtocols().Split("\r\n".ToCharArray(), StringSplitOptions.RemoveEmptyEntries)); break;
                 case "show-recent": ShowRecent(); break;
-                case "show-subtitle-tracks": ShowSubtitleTracks(); break;
-                case "show-text": ShowText(args[0], Convert.ToInt32(args[1]), Convert.ToInt32(args[2])); break;
-                case "window-scale": WindowScale(float.Parse(args[0], CultureInfo.InvariantCulture)); break;
-
-                // deprecated 2019
-                case "add-files-to-playlist": OpenFiles("append"); break;
-
-                // deprecated 2020
-                case "execute-mpv-command": Msg.ShowError("command was removed, reset input.conf by deleting it, in the new menu use the on screen console."); break;
-                case "key-binding": if (args[0] == "show-playlist") ShowPlaylist(); break;
-
-                // deprecated 2022
                 case "show-setup-dialog": ShowSetupDialog(); break;
-                case "open-url": OpenFromClipboard(); break;
+                case "show-subtitle-tracks": ShowSubtitleTracks(); break;
+                case "show-text":
+                    if (args.Length > 0)
+                    {
+                        int dur = args.Length > 1 && int.TryParse(args[1], out int d) ? d : 0;
+                        int fs = args.Length > 2 && int.TryParse(args[2], out int f) ? f : 0;
+                        ShowText(args[0], dur, fs);
+                    }
+                    break;
+                case "window-scale":
+                    if (args.Length > 0 && float.TryParse(args[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float scale))
+                        WindowScale(scale);
+                    break;
             }
         }
 
+        public static void ShowInExplorer()
+        {
+            string path = Core.GetPropertyString("path");
+            if (string.IsNullOrEmpty(path) || CorePlayer.IsRemotePath(path))
+                return;
+
+            path = Core.ConvertFilePath(path);
+            if (File.Exists(path))
+                ProcessHelp.Execute("explorer.exe", $"/select,\"{path}\"");
+            else if (Directory.Exists(path))
+                ProcessHelp.Execute("explorer.exe", $"\"{path}\"");
+        }
 
         public static void ShowTextWithEditor(string name, string text)
         {
             string file = Path.Combine(Path.GetTempPath(), name + ".txt");
-            App.TempFiles.Add(file);
-            File.WriteAllText(file, BR + text.Trim() + BR);
+            App.AddTempFile(file);
+            File.WriteAllText(file, BR + (text ?? "").Trim() + BR);
             ProcessHelp.ShellExecute(file);
         }
 
@@ -142,13 +163,14 @@ namespace mpvnet
 
             if (count > 0)
                 Core.Command("cycle pause");
-            else if (App.Settings.RecentFiles.Count > 0)
+            else
             {
-                foreach (string i in App.Settings.RecentFiles)
+                foreach (string entry in App.GetRecentFilesSnapshot())
                 {
-                    if (i.Contains("://") || File.Exists(i))
+                    string path = App.GetTitleAndPath(entry).Path;
+                    if (!string.IsNullOrEmpty(path) && (CorePlayer.IsRemotePath(path) || File.Exists(path)))
                     {
-                        Core.LoadFiles(new[] { i }, true, false);
+                        Core.LoadFiles(new[] { path }, true, false);
                         break;
                     }
                 }
@@ -161,10 +183,9 @@ namespace mpvnet
                 return;
 
             string text;
-            long fileSize = 0;
             string path = Core.GetPropertyString("path");
 
-            if (File.Exists(path))
+            if (!CorePlayer.IsRemotePath(path) && File.Exists(path))
             {
                 if (CorePlayer.AudioTypes.Contains(path.Ext()))
                 {
@@ -174,7 +195,7 @@ namespace mpvnet
                 }
                 else if (CorePlayer.ImageTypes.Contains(path.Ext()))
                 {
-                    fileSize = new FileInfo(path).Length;
+                    long fileSize = new FileInfo(path).Length;
                     text = "Width: " + Core.GetPropertyInt("width") + "\n" +
                            "Height: " + Core.GetPropertyInt("height") + "\n" +
                            "Size: " + Convert.ToInt32(fileSize / 1024.0) + " KB\n" +
@@ -195,26 +216,38 @@ namespace mpvnet
             string audioCodec = Core.GetPropertyString("audio-codec-name").ToUpper();
             int width = Core.GetPropertyInt("video-params/w");
             int height = Core.GetPropertyInt("video-params/h");
-            TimeSpan len = TimeSpan.FromSeconds(Core.GetPropertyDouble("duration"));
+            TimeSpan len = SafeTimeSpan(Core.GetPropertyDouble("duration", false));
             text = path.FileName() + "\n";
-            text += FormatTime(len.TotalMinutes) + ":" + FormatTime(len.Seconds) + "\n";
-            if (fileSize > 0) text += Convert.ToInt32(fileSize / 1024.0 / 1024.0) + " MB\n";
+            text += FormatDuration(len) + "\n";
             text += $"{width} x {height}\n";
             text += $"{videoFormat}\n{audioCodec}";
             Core.CommandV("show-text", text, "5000");
         }
 
-        static string FormatTime(double value) => ((int)value).ToString("00");
+        static TimeSpan SafeTimeSpan(double seconds)
+        {
+            if (double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds < 0)
+                return TimeSpan.Zero;
+            if (seconds > TimeSpan.MaxValue.TotalSeconds - 1)
+                return TimeSpan.Zero;
+            return TimeSpan.FromSeconds(seconds);
+        }
+
+        static string FormatDuration(TimeSpan ts)
+        {
+            int totalHours = (int)ts.TotalHours;
+            return totalHours > 0
+                ? $"{totalHours:00}:{ts.Minutes:00}:{ts.Seconds:00}"
+                : $"{ts.Minutes:00}:{ts.Seconds:00}";
+        }
 
         public static void ShowProgress()
         {
-            TimeSpan position = TimeSpan.FromSeconds(Core.GetPropertyDouble("time-pos"));
-            TimeSpan duration = TimeSpan.FromSeconds(Core.GetPropertyDouble("duration"));
+            TimeSpan position = SafeTimeSpan(Core.GetPropertyDouble("time-pos", false));
+            TimeSpan duration = SafeTimeSpan(Core.GetPropertyDouble("duration", false));
 
-            string text = FormatTime(position.TotalMinutes) + ":" +
-                          FormatTime(position.Seconds) + " / " +
-                          FormatTime(duration.TotalMinutes) + ":" +
-                          FormatTime(duration.Seconds) + "    " +
+            string text = FormatDuration(position) + " / " +
+                          FormatDuration(duration) + "    " +
                           DateTime.Now.ToString("H:mm dddd d MMMM", CultureInfo.InvariantCulture);
 
             Core.CommandV("show-text", text, "5000");
@@ -232,9 +265,12 @@ namespace mpvnet
                 string clipboard = WinForms.Clipboard.GetText();
                 List<string> files = new List<string>();
 
-                foreach (string i in clipboard.Split("\r\n".ToCharArray(), StringSplitOptions.RemoveEmptyEntries))
-                    if (i.Contains("://") || File.Exists(i))
-                        files.Add(i);
+                foreach (string raw in clipboard.Split("\r\n".ToCharArray(), StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string item = raw.Trim().Trim('"');
+                    if (item.Contains("://") || File.Exists(item))
+                        files.Add(item);
+                }
 
                 if (files.Count == 0)
                 {
@@ -252,7 +288,7 @@ namespace mpvnet
             {
                 string path = Core.GetPropertyString("path");
 
-                if (File.Exists(path))
+                if (!CorePlayer.IsRemotePath(path) && File.Exists(path))
                     d.InitialDirectory = Path.GetDirectoryName(path);
 
                 d.Multiselect = true;
@@ -269,7 +305,7 @@ namespace mpvnet
             {
                 string path = Core.GetPropertyString("path");
 
-                if (File.Exists(path))
+                if (!CorePlayer.IsRemotePath(path) && File.Exists(path))
                     d.InitialDirectory = Path.GetDirectoryName(path);
 
                 d.Multiselect = true;
@@ -279,6 +315,13 @@ namespace mpvnet
                         Core.CommandV("audio-add", i);
             }
         });
+
+        static string StripTrackPrefix(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return "";
+            return text.Length > 3 && text[1] == ':' && text[2] == ' ' ? text.Substring(3) : text;
+        }
 
         public static void CycleAudio()
         {
@@ -290,21 +333,19 @@ namespace mpvnet
 
                 if (tracks.Length < 1)
                 {
-                    Core.CommandV("show-text", "No audio tracks");
+                    Core.CommandV("show-text", I18n._("No audio tracks"));
                     return;
                 }
 
                 int aid = Core.GetPropertyInt("aid");
+                int curIdx = Array.FindIndex(tracks, t => t.ID == aid);
+                int nextIdx = (curIdx < 0 || tracks.Length > 1) ? (curIdx + 1) % tracks.Length : curIdx;
+                MediaTrack selected = tracks[nextIdx];
 
-                if (tracks.Length > 1)
-                {
-                    if (++aid > tracks.Length)
-                        aid = 1;
+                if (selected.ID != aid)
+                    Core.SetPropertyInt("aid", selected.ID);
 
-                    Core.SetPropertyInt("aid", aid);
-                }
-
-                Core.CommandV("show-text", aid + "/" + tracks.Length + ": " + tracks[aid - 1].Text.Substring(3), "5000");
+                Core.CommandV("show-text", (nextIdx + 1) + "/" + tracks.Length + ": " + StripTrackPrefix(selected.Text), "5000");
             }
         }
 
@@ -318,31 +359,39 @@ namespace mpvnet
 
                 if (tracks.Length < 1)
                 {
-                    Core.CommandV("show-text", "No subtitles");
+                    Core.CommandV("show-text", I18n._("No subtitles"));
                     return;
                 }
 
                 int sid = Core.GetPropertyInt("sid");
+                int curIdx = Array.FindIndex(tracks, t => t.ID == sid);
 
-                if (tracks.Length > 1)
+                if (curIdx == tracks.Length - 1)
                 {
-                    if (++sid > tracks.Length)
-                        sid = 0;
-
-                    Core.SetPropertyInt("sid", sid);
+                    Core.CommandV("set", "sid", "no");
+                    Core.CommandV("show-text", I18n._("No subtitles"));
                 }
-
-                if (sid == 0)
-                    Core.CommandV("show-text", "No subtitle");
                 else
-                    Core.CommandV("show-text", sid + "/" + tracks.Length + ": " + tracks[sid - 1].Text.Substring(3), "5000");
+                {
+                    int nextIdx = curIdx + 1;
+                    MediaTrack selected = tracks[nextIdx];
+                    Core.SetPropertyInt("sid", selected.ID);
+                    Core.CommandV("show-text", (nextIdx + 1) + "/" + tracks.Length + ": " + StripTrackPrefix(selected.Text), "5000");
+                }
             }
         }
 
         public static void ShowCommands()
         {
             string jsonString = Core.GetPropertyString("command-list");
-            var jsonObject = jsonString.FromJson<List<Dictionary<string, object>>>().OrderBy(i => i["name"]);
+            var parsed = string.IsNullOrWhiteSpace(jsonString)
+                ? null
+                : jsonString.FromJson<List<Dictionary<string, object>>>();
+
+            if (parsed == null)
+                return;
+
+            var jsonObject = parsed.Where(i => i != null && i.ContainsKey("name")).OrderBy(i => i["name"]);
             StringBuilder sb = new StringBuilder();
 
             foreach (Dictionary<string, object> dic in jsonObject)
@@ -350,14 +399,17 @@ namespace mpvnet
                 sb.AppendLine();
                 sb.AppendLine(dic["name"].ToString());
 
-                foreach (Dictionary<string, object> i2 in dic["args"] as List<object>)
+                if (dic.TryGetValue("args", out object argsObj) && argsObj is List<object> argList)
                 {
-                    string value = i2["name"].ToString() + " <" + i2["type"].ToString().ToLower() + ">";
+                    foreach (Dictionary<string, object> i2 in argList.OfType<Dictionary<string, object>>())
+                    {
+                        string value = i2["name"].ToString() + " <" + i2["type"].ToString().ToLower() + ">";
 
-                    if ((bool)i2["optional"] == true)
-                        value = "[" + value + "]";
+                        if (i2.TryGetValue("optional", out object opt) && opt is bool isOpt && isOpt)
+                            value = "[" + value + "]";
 
-                    sb.AppendLine("    " + value);
+                        sb.AppendLine("    " + value);
+                    }
                 }
             }
 
@@ -368,36 +420,70 @@ namespace mpvnet
 
         public static void WindowScale(float value) => Core.RaiseWindowScaleNET(value);
 
+        static readonly object ShowTextFontLock = new object();
         static int ShowTextFontGen;
+        static int? SavedOsdFontSize;
 
         public static void ShowText(string text, int duration = 0, int fontSize = 0)
         {
             if (string.IsNullOrEmpty(text))
                 return;
 
-            if (duration == 0)
+            if (duration <= 0)
                 duration = Core.GetPropertyInt("osd-duration");
+            if (duration <= 0)
+                duration = 2000;
 
-            int prev = Core.GetPropertyInt("osd-font-size");
-            if (fontSize <= 0)
-                fontSize = prev;
+            int gen = 0;
+            bool scheduleRestore = false;
 
-            // show-text paints async; restoring osd-font-size immediately loses the size.
-            int gen = ++ShowTextFontGen;
-            if (fontSize != prev)
-                Core.SetPropertyInt("osd-font-size", fontSize);
+            lock (ShowTextFontLock)
+            {
+                if (fontSize > 0)
+                {
+                    int current = Core.GetPropertyInt("osd-font-size");
+                    if (!SavedOsdFontSize.HasValue)
+                    {
+                        if (fontSize != current)
+                        {
+                            SavedOsdFontSize = current;
+                            Core.SetPropertyInt("osd-font-size", fontSize);
+                            scheduleRestore = true;
+                        }
+                    }
+                    else
+                    {
+                        if (fontSize != current)
+                            Core.SetPropertyInt("osd-font-size", fontSize);
+                        scheduleRestore = true;
+                    }
 
-            Core.CommandV("show-text", text, duration.ToString());
+                    if (scheduleRestore)
+                        gen = ++ShowTextFontGen;
+                }
+            }
 
-            if (fontSize != prev)
+            Core.CommandV("show-text", text, duration.ToString(CultureInfo.InvariantCulture));
+
+            if (scheduleRestore)
             {
                 int wait = duration + 300;
+                int capturedGen = gen;
                 App.RunTask(() =>
                 {
                     Task.Delay(wait).Wait();
-                    if (gen != ShowTextFontGen)
-                        return;
-                    try { Core.SetPropertyInt("osd-font-size", prev); } catch { }
+                    int? restoreTo = null;
+                    lock (ShowTextFontLock)
+                    {
+                        if (capturedGen == ShowTextFontGen && SavedOsdFontSize.HasValue)
+                        {
+                            restoreTo = SavedOsdFontSize.Value;
+                            SavedOsdFontSize = null;
+                        }
+                    }
+
+                    if (restoreTo.HasValue)
+                        try { Core.SetPropertyInt("osd-font-size", restoreTo.Value); } catch { }
                 });
             }
         }
@@ -482,7 +568,7 @@ namespace mpvnet
         {
             List<CommandPaletteItem> items = new List<CommandPaletteItem>();
 
-            foreach (string path in App.Settings.RecentFiles)
+            foreach (string path in App.GetRecentFilesSnapshot())
             {
                 var file = App.GetTitleAndPath(path);
 
@@ -524,11 +610,11 @@ namespace mpvnet
                     proc.WaitForExit();
 
                     if (proc.ExitCode == 0)
-                        Msg.ShowInfo("File associations were successfully " + 
+                        App.ShowInfo("File associations were successfully " +
                             (perceivedType == "unreg" ? "removed" : "created") +
                             ".\n\nFile Explorer icons will refresh after process restart.");
                     else
-                        Msg.ShowError("Error creating file associations.");
+                        App.ShowError("Error creating file associations.");
                 }
             } catch { }
         }
@@ -616,6 +702,9 @@ namespace mpvnet
         public static void PlaylistRandom()
         {
             int count = Core.GetPropertyInt("playlist-count");
+            if (count < 2)
+                return;
+
             Core.SetPropertyInt("playlist-pos", new Random().Next(count));
         }
 
