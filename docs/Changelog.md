@@ -1,4 +1,20 @@
 
+# v6.3.0.0
+
+### 新增功能
+- **远程媒体库（SMB / WebDAV / FTP / FTPS / SFTP）**：新增双栏独立窗口「远程媒体库」（`打开 > 远程媒体库...` / `Ctrl+O`，自动升级旧版 `input.conf`），支持多连接管理、面包屑导航、路径直输（`Ctrl+L`）、当前目录筛选（`Ctrl+F`）、仅显示媒体文件过滤、多列自然排序与正在播放高亮。
+- **零落盘流式播放与智能联动**：SMB 支持 UNC 路径直连播放；WebDAV / FTP / FTPS / SFTP 通过内置本地回环 HTTP/1.1 Range 代理（128 位随机令牌认证）实现秒开与精准拖动，支持自动加载同目录媒体（完整保留中文标题与 URL 解码兜底）及自动挂载同目录匹配字幕，且自动排除临时代理 URL 不写入最近播放列表。
+- **远程下载与删除**：支持单文件、多选及文件夹递归下载（原子 `.part` 落盘、进度条、实时速度与中途取消），支持跨全协议删除远程文件与递归删除目录（含二次确认、根目录/共享根防误删、符号链接安全解链及只读属性处理）。
+- **便携 AES 凭据加密与 SFTP 密钥体验**：所有远程连接密码、私钥口令与 SSH 私钥正文均通过 `AES-256-CBC + HMAC-SHA256` 加密存储在配置目录（`remote-sources.xml` + `remote-secret.key`），方便整目录迁移；连接配置窗新增密码/口令明文切换小眼睛按钮，并支持直接粘贴或导入 SSH 私钥文本。
+
+### 重要修复与体验优化
+- **SMB3 / WebDAV 目录刷新实时性**：升级 SMB 目录枚举为 Win32 `CreateFileW` + `GetFileInformationByHandleEx(FileIdBothDirectoryRestartInfo)`，并新增并发存在性探测自动过滤 Samba SMB3 目录租约下已删除的幽灵条目；为 WebDAV `PROPFIND`/`HEAD` 请求禁用 HTTP 缓存。
+- **右键菜单流畅度与交互修复**：将右键菜单的 `libmpv` 属性快照采集移至后台线程并预热模板，消除首次右键 ~1 秒无响应；禁用菜单及子菜单淡出动画并在命令/二级窗口弹出前立即同步收起菜单；修复打开远程媒体库后右键菜单闪现半隐藏消失的问题。
+- **启动与稳定性修复**：修复 `Core.Init` 初始化失败（如缺失 `libmpv-2.dll`）时残留不可关闭空白窗口的问题；为 `osc-idlescreen` 传入 `no_osd` 消除每次启动左上角弹出 `OSC logo visibility: no` 提示；将断点续播启动检测移至后台线程避免阻塞 UI。
+
+### 工程与发布
+- 项目依赖由 `packages.config` 迁移至 `PackageReference`（引入 `FluentFTP` 与 `SSH.NET`），并更新 GitHub Actions 发布流水线自动还原依赖及打包全部运行时 DLL。
+
 # v6.2.0.0
 
 ### 重要修复
