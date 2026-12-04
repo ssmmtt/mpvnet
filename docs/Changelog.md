@@ -1,4 +1,19 @@
 
+# v6.2.0.0
+
+### 重要修复
+- **配置与快捷键编辑器**：修复 `StringSetting` 未初始化默认值导致保存时清空 `recent-count` / `hold-speed-right` 的问题；修复中文模式下配置编辑器首次打开空白、“专属选项”漏项、修改 `slang` 未实时同步及保存丢失手写配置；修复 `InputWindow` 因 LF 换行重复写入整份默认 `input.conf` 与删除空行空引用崩溃。
+- **快捷键与全屏体验**：将默认 `ESC` 规范为退出全屏（`Exit Fullscreen`），并自动将旧版 `input.conf` 中的 `Esc quit` 迁移为退出全屏；修复无边框/最大化切换退出全屏异常；修复长按倍速拦截 `Ctrl/Alt/Shift+Right` 组合键及窗口失焦后永久卡死倍速的问题；解决默认 `Ctrl+7` / `Ctrl+8` 快捷键冲突（音轨/字幕列表改为 `Alt+7` / `Alt+8`）。
+- **空闲 Logo 重叠根治**：禁用 mpv 原生重复的 `osc-idlescreen`，改用 mpv 实际渲染尺寸 `osd-dimensions` 与透明预乘通道精确居中绘制 Logo，彻底消除双图标重叠与 12 月圣诞帽偏移露边问题。
+- **单实例 IPC 与多显示器**：将 `WM_COPYDATA` 升级为 `CharSet.Unicode`，解决 UTF-8 长中文路径截断与越界读取；修复无边框模式在 x64 副屏负坐标下的 `OverflowException` 崩溃、多显示器窗口移动偏移及空闲缩放除零崩溃。
+- **原生互操作与并发稳定性**：修复 `libmpv` 初始化空句柄顺序、退出销毁竞态、属性回调持锁死锁与关闭卡死 10 秒问题；修复 `RecentFiles`、`TempFiles`、`Taskbar` COM 跨线程调用及 GDI+/HDC/Hook 资源泄漏。
+- **字幕语言、倍速与播放功能**：修正 ISO 639-2/B→T 书目语言码反向映射及 Win10/11 下 3 字母语言码显示“未知语言”的缺陷；修复 `SpeedPersistence` 污染 `[profile]` 段与前缀误删；修复音轨/字幕切换越界、连按 `I` 键锁死小号 OSD 字体及 `.lnk`/远程盘加载问题。
+- **安全性改进**：新增内置 `show-in-explorer` 命令替代默认 `input.conf` 中存在命令注入风险的 PowerShell 调用，移除目录创建中的外部 PowerShell 执行。
+
+### 工程与发布
+- 新增 GitHub Actions 标签自动构建与发布流水线（`v*` tag 自动编译 `Release|x64`、运行校验、打包含 `libmpv-2.dll` 与 `MediaInfo.dll` 的便携 zip 与 `SHA256SUMS.txt` 并发布 Release）。
+- 升级 `tools/` 校验脚本直接验证编译后的 `mpvnet.exe`，并清理全部编译警告。
+
 # v6.1.0.0
 
 - save-position-on-quit defaults to yes; watch-later also restores start position (resume-last continues from last progress)
