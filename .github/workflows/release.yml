@@ -173,12 +173,26 @@ jobs:
           Copy-Item 'deps/MediaInfo.dll' $inner
           Copy-Item 'License.txt' $inner
 
+          # Create portable_config so extracted zip runs in true portable mode out of the box
+          # without overwriting any existing user config files during in-place upgrades.
+          $portableDir = Join-Path $inner 'portable_config'
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          $portableNote = @(
+            '此目录用于启用 mpv.net 便携模式（配置、历史记录与远程媒体库凭据均保存在此目录）。',
+            '保留此目录即可将全部配置保存在程序目录下；覆盖更新程序时不会覆盖您的已有配置文件。'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $portableDir 'README.txt'), $portableNote + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+
           $sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
           $sevenZip = if ($sevenZipCmd) { $sevenZipCmd.Source } else { 'C:\Program Files\7-Zip\7z.exe' }
           $zip = Join-Path $packDir "$name.zip"
           & $sevenZip a -tzip -mx=9 $zip $inner | Out-Null
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zip)) {
             throw "打包 $zip 失败"
+          }
+          $zipListing = & $sevenZip l $zip | Out-String
+          if ($zipListing -notmatch 'portable_config[\\/]README\.txt') {
+            throw "校验失败：$zip 中缺少 portable_config 目录"
           }
 
           $hash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
