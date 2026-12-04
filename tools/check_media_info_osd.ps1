@@ -1,9 +1,12 @@
 ﻿# Verify real C# Commands.MediaInfoOsdLineEstimate / MediaInfoOsdFontSize from compiled mpvnet.exe.
+param([string]$ExePath = '')
 $ErrorActionPreference = 'Stop'
 
-$exe = Join-Path $PSScriptRoot '..\src\bin\mpvnet.exe'
-if (-not (Test-Path $exe)) { throw "Build mpv.net first: missing $exe" }
-[void][System.Reflection.Assembly]::LoadFrom((Resolve-Path $exe).Path)
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    $ExePath = Join-Path $PSScriptRoot '..\src\bin\mpvnet.exe'
+}
+if (-not (Test-Path $ExePath)) { throw "Build mpv.net first: missing $ExePath" }
+[void][System.Reflection.Assembly]::LoadFrom((Resolve-Path $ExePath).Path)
 
 $failed = 0
 function Assert([bool]$cond, [string]$msg) {

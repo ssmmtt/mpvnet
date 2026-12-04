@@ -1,0 +1,260 @@
+# 推送 v* tag 后：编译 Windows x64 Release，拉取 libmpv-2.dll 与 MediaInfo.dll，
+# 打包开箱即用的便携 zip 并生成 SHA256SUMS.txt，发布到本仓库 GitHub Releases。
+# 版本以 src/Properties/AssemblyInfo.cs 中的 AssemblyFileVersion 为准；
+# 支持 v6.1.0.0、v6.1.0 或带预发布后缀如 v6.1.0-beta.1（含 "-" 时自动标记为 prerelease）。
+# 附注 tag（git tag -a）的说明会作为 Release 正文；轻量 tag 则自动附加依赖版本信息。
+# 无需额外 Secrets（仅使用内置 GITHUB_TOKEN）。
+name: Release
+run-name: Release ${{ github.ref_name }}
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: windows-x64
+    runs-on: windows-latest
+    outputs:
+      libmpv_version: ${{ steps.deps.outputs.libmpv_version }}
+      mediainfo_version: ${{ steps.deps.outputs.mediainfo_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches AssemblyInfo version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[0-9A-Za-z.-]+)?$') {
+            throw "tag 格式无效：$tag（示例：v6.1.0.0、v6.1.0 或 v6.1.0-beta.1）"
+          }
+          $want = $Matches[1]
+          if ($want -match '^\d+\.\d+\.\d+$') {
+            $want = "$want.0"
+          }
+
+          $asmInfo = Get-Content -Raw 'src/Properties/AssemblyInfo.cs'
+          $asmVer = [regex]::Match($asmInfo, '(?m)^\s*\[assembly:\s*AssemblyVersion\("([^"]+)"\)\]').Groups[1].Value
+          $fileVer = [regex]::Match($asmInfo, '(?m)^\s*\[assembly:\s*AssemblyFileVersion\("([^"]+)"\)\]').Groups[1].Value
+          if (-not $asmVer -or -not $fileVer) {
+            throw "无法从 src/Properties/AssemblyInfo.cs 解析版本号"
+          }
+          if ($asmVer -ne $fileVer) {
+            throw "AssemblyInfo.cs 中 AssemblyVersion($asmVer) 与 AssemblyFileVersion($fileVer) 不一致"
+          }
+          if ($fileVer -ne $want) {
+            throw "tag $tag (期望 $want) 与 AssemblyInfo.cs version=$fileVer 不一致；请先更新版本号再打 tag"
+          }
+          Write-Host "version ok: $fileVer (tag: $tag)"
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: nuget/setup-nuget@v2
+
+      - name: Restore NuGet packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          nuget restore src/packages.config -PackagesDirectory packages
+          if ($LASTEXITCODE -ne 0) { throw "nuget restore 失败" }
+
+      - name: Build Release x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          msbuild src/mpv.net.csproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /v:minimal /nologo
+          if ($LASTEXITCODE -ne 0) { throw "msbuild 编译失败" }
+
+      - name: Run verification checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'src/bin/x64/Release/mpvnet.exe'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/check_media_info_osd.ps1 -ExePath $exe
+          if ($LASTEXITCODE -ne 0) { throw "check_media_info_osd.ps1 失败" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/check_sub_prefer.ps1 -ExePath $exe
+          if ($LASTEXITCODE -ne 0) { throw "check_sub_prefer.ps1 失败" }
+
+      - name: Download runtime DLLs (libmpv & MediaInfo)
+        id: deps
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $depsDir = Join-Path $PWD 'deps'
+          New-Item -ItemType Directory -Force -Path $depsDir | Out-Null
+
+          $ghHeaders = @{
+            'User-Agent'    = 'mpvnet-release-workflow'
+            'Authorization' = "Bearer $env:GH_TOKEN"
+            'Accept'        = 'application/vnd.github+json'
+          }
+
+          $sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
+          $sevenZip = if ($sevenZipCmd) { $sevenZipCmd.Source } else { 'C:\Program Files\7-Zip\7z.exe' }
+          if (-not (Test-Path $sevenZip)) { throw "找不到 7z.exe" }
+
+          # 1) libmpv-2.dll from shinchiro/mpv-winbuild-cmake (generic x86_64, excluding v3)
+          $mpvRel = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $ghHeaders
+          $mpvAsset = $mpvRel.assets |
+            Where-Object { $_.name -match '^mpv-dev-x86_64-(?!v3-).*\.7z$' } |
+            Select-Object -First 1
+          if (-not $mpvAsset) {
+            throw "未在 shinchiro/mpv-winbuild-cmake ($($mpvRel.tag_name)) 找到通用 x86_64 mpv-dev 压缩包"
+          }
+          $mpv7z = Join-Path $depsDir $mpvAsset.name
+          Write-Host "Downloading $($mpvAsset.browser_download_url)"
+          Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpv7z
+          & $sevenZip e $mpv7z "-o$depsDir" 'libmpv-2.dll' -r -y | Out-Null
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $depsDir 'libmpv-2.dll'))) {
+            throw "未能从 $($mpvAsset.name) 提取 libmpv-2.dll"
+          }
+          $libmpvVer = "$($mpvRel.tag_name) ($($mpvAsset.name))"
+          Write-Host "libmpv ready: $libmpvVer"
+
+          # 2) MediaInfo.dll from MediaArea (try recent MediaInfoLib releases)
+          $miRels = Invoke-RestMethod -Uri 'https://api.github.com/repos/MediaArea/MediaInfoLib/releases?per_page=5' -Headers $ghHeaders
+          $miVer = $null
+          $mi7z = $null
+          foreach ($rel in $miRels) {
+            $candidateVer = $rel.tag_name.TrimStart('v')
+            $candidateUrl = "https://mediaarea.net/download/binary/libmediainfo0/$candidateVer/MediaInfo_DLL_${candidateVer}_Windows_x64_WithoutInstaller.7z"
+            $candidateFile = Join-Path $depsDir "MediaInfo_${candidateVer}.7z"
+            try {
+              Write-Host "Trying $candidateUrl"
+              Invoke-WebRequest -Uri $candidateUrl -OutFile $candidateFile -Headers @{ 'User-Agent' = 'mpvnet-release-workflow' }
+              $miVer = $candidateVer
+              $mi7z = $candidateFile
+              break
+            }
+            catch {
+              Write-Warning "跳过 MediaInfo $candidateVer : $($_.Exception.Message)"
+              Remove-Item $candidateFile -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not $mi7z) {
+            throw "无法从 MediaArea 下载 MediaInfo_DLL Windows x64 压缩包"
+          }
+          & $sevenZip e $mi7z "-o$depsDir" 'MediaInfo.dll' -r -y | Out-Null
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $depsDir 'MediaInfo.dll'))) {
+            throw "未能从 $mi7z 提取 MediaInfo.dll"
+          }
+          Write-Host "MediaInfo ready: v$miVer"
+
+          "libmpv_version=$libmpvVer" >> $env:GITHUB_OUTPUT
+          "mediainfo_version=v$miVer" >> $env:GITHUB_OUTPUT
+
+      - name: Pack portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          $name = "mpvnet-$ver-windows-x64-portable"
+          $packDir = Join-Path $PWD 'pack'
+          $inner = Join-Path (Join-Path $packDir $name) 'mpv.net'
+          New-Item -ItemType Directory -Force -Path $inner | Out-Null
+
+          $releaseDir = 'src/bin/x64/Release'
+          Copy-Item (Join-Path $releaseDir 'mpvnet.exe') $inner
+          Copy-Item (Join-Path $releaseDir 'mpvnet.exe.config') $inner
+          Copy-Item (Join-Path $releaseDir 'Locale') (Join-Path $inner 'Locale') -Recurse
+          Copy-Item 'deps/libmpv-2.dll' $inner
+          Copy-Item 'deps/MediaInfo.dll' $inner
+          Copy-Item 'License.txt' $inner
+
+          $sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
+          $sevenZip = if ($sevenZipCmd) { $sevenZipCmd.Source } else { 'C:\Program Files\7-Zip\7z.exe' }
+          $zip = Join-Path $packDir "$name.zip"
+          & $sevenZip a -tzip -mx=9 $zip $inner | Out-Null
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zip)) {
+            throw "打包 $zip 失败"
+          }
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          $sumsFile = Join-Path $packDir 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsFile, "$hash  $name.zip`n")
+
+          Get-Item $zip, $sumsFile | Format-List FullName, Length
+          Get-Content $sumsFile
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mpvnet-windows-x64
+          path: |
+            pack/*.zip
+            pack/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Prepare release notes
+        id: notes
+        shell: bash
+        env:
+          LIBMPV_VER: ${{ needs.build.outputs.libmpv_version }}
+          MEDIAINFO_VER: ${{ needs.build.outputs.mediainfo_version }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}" --force
+          BODY=$(git for-each-ref "refs/tags/${TAG}" --format='%(contents)')
+          BODY=$(printf '%s\n' "$BODY" | sed -e :a -e '/^$/{$d;N;ba' -e '}')
+
+          if [[ "$TAG" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "make_latest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          DEPS_BLOCK=$(printf '### Bundled Dependencies\n- **libmpv (shinchiro)**: %s\n- **MediaInfo**: %s\n' "$LIBMPV_VER" "$MEDIAINFO_VER")
+
+          if [ -n "$BODY" ]; then
+            FULL_BODY=$(printf '%s\n\n%s\n' "$BODY" "$DEPS_BLOCK")
+          else
+            FULL_BODY="$DEPS_BLOCK"
+          fi
+
+          DELIM="NOTES_$(date +%s)"
+          {
+            echo "body<<${DELIM}"
+            printf '%s\n' "$FULL_BODY"
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish release on this repository
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: mpv.net ${{ github.ref_name }}
+          body: ${{ steps.notes.outputs.body }}
+          prerelease: ${{ steps.notes.outputs.prerelease }}
+          make_latest: ${{ steps.notes.outputs.make_latest }}
+          files: |
+            artifacts/*-portable.zip
+            artifacts/SHA256SUMS.txt
+          fail_on_unmatched_files: true
