@@ -22,16 +22,34 @@ namespace mpvnet
     {
         public void MainEventLoop()
         {
-            while (true)
-                mpv_wait_event(Handle, -1);
+            try
+            {
+                while (Handle != IntPtr.Zero)
+                {
+                    IntPtr ptr = mpv_wait_event(Handle, -1);
+                    if (ptr == IntPtr.Zero)
+                        return;
+
+                    mpv_event evt = Marshal.PtrToStructure<mpv_event>(ptr);
+                    if (evt.event_id == mpv_event_id.MPV_EVENT_SHUTDOWN)
+                        return;
+                }
+            }
+            finally
+            {
+                MainEventLoopExited.Set();
+            }
         }
 
         public void EventLoop()
         {
-            while (true)
+            while (NamedHandle != IntPtr.Zero)
             {
                 IntPtr ptr = mpv_wait_event(NamedHandle, -1);
-                mpv_event evt = (mpv_event)Marshal.PtrToStructure(ptr, typeof(mpv_event));
+                if (ptr == IntPtr.Zero)
+                    return;
+
+                mpv_event evt = Marshal.PtrToStructure<mpv_event>(ptr);
 
                 try
                 {
@@ -39,12 +57,21 @@ namespace mpvnet
                     {
                         case mpv_event_id.MPV_EVENT_SHUTDOWN:
                             IsQuitNeeded = false;
-                            Shutdown?.Invoke();
-                            ShutdownAutoResetEvent.Set();
+                            try
+                            {
+                                Shutdown?.Invoke();
+                            }
+                            finally
+                            {
+                                ShutdownAutoResetEvent.Set();
+                            }
                             return;
                         case mpv_event_id.MPV_EVENT_LOG_MESSAGE:
                             {
-                                var data = (mpv_event_log_message)Marshal.PtrToStructure(evt.data, typeof(mpv_event_log_message));
+                                if (evt.data == IntPtr.Zero)
+                                    break;
+
+                                var data = Marshal.PtrToStructure<mpv_event_log_message>(evt.data);
 
                                 if (data.log_level == mpv_log_level.MPV_LOG_LEVEL_INFO)
                                 {
@@ -64,13 +91,16 @@ namespace mpvnet
                             break;
                         case mpv_event_id.MPV_EVENT_CLIENT_MESSAGE:
                             {
-                                var data = (mpv_event_client_message)Marshal.PtrToStructure(evt.data, typeof(mpv_event_client_message));
+                                if (evt.data == IntPtr.Zero)
+                                    break;
+
+                                var data = Marshal.PtrToStructure<mpv_event_client_message>(evt.data);
                                 string[] args = ConvertFromUtf8Strings(data.args, data.num_args);
 
-                                if (UseNewMsgModel && args[0] != "mpv.net")
-                                    App.RunTask(() => Commands.Execute(args[0], args.Skip(1).ToArray()));
-                                else if (args.Length > 1 && args[0] == "mpv.net")
-                                    App.RunTask(() => Commands.Execute(args[1], args.Skip(2).ToArray()));
+                                if (args.Length == 0)
+                                    break;
+
+                                App.RunTask(() => Commands.Execute(args[0], args.Skip(1).ToArray()));
 
                                 if (args.Length > 1 && args[0] == "osc-idlescreen")
                                 {
@@ -129,63 +159,85 @@ namespace mpvnet
                             break;
                         case mpv_event_id.MPV_EVENT_PROPERTY_CHANGE:
                             {
-                                var data = (mpv_event_property)Marshal.PtrToStructure(evt.data, typeof(mpv_event_property));
+                                if (evt.data == IntPtr.Zero)
+                                    break;
 
-                                if (data.format == mpv_format.MPV_FORMAT_FLAG)
+                                var data = Marshal.PtrToStructure<mpv_event_property>(evt.data);
+                                string propName = ConvertFromUtf8(data.name);
+
+                                if (data.format == mpv_format.MPV_FORMAT_FLAG && data.data != IntPtr.Zero)
                                 {
+                                    bool value = Marshal.ReadInt32(data.data) != 0;
+                                    Action<bool>[] actions = null;
+
                                     lock (BoolPropChangeActions)
-                                        foreach (var pair in BoolPropChangeActions)
-                                            if (pair.Key == data.name)
-                                            {
-                                                bool value = Marshal.PtrToStructure<int>(data.data) == 1;
+                                    {
+                                        if (BoolPropChangeActions.TryGetValue(propName, out var list))
+                                            actions = list.ToArray();
+                                    }
 
-                                                foreach (var action in pair.Value)
-                                                    action.Invoke(value);
-                                            }
+                                    if (actions != null)
+                                        foreach (var action in actions)
+                                            action?.Invoke(value);
                                 }
-                                else if (data.format == mpv_format.MPV_FORMAT_STRING)
+                                else if (data.format == mpv_format.MPV_FORMAT_STRING && data.data != IntPtr.Zero)
                                 {
+                                    string value = ConvertFromUtf8(Marshal.ReadIntPtr(data.data));
+                                    Action<string>[] actions = null;
+
                                     lock (StringPropChangeActions)
-                                        foreach (var pair in StringPropChangeActions)
-                                            if (pair.Key == data.name)
-                                            {
-                                                string value = ConvertFromUtf8(Marshal.PtrToStructure<IntPtr>(data.data));
+                                    {
+                                        if (StringPropChangeActions.TryGetValue(propName, out var list))
+                                            actions = list.ToArray();
+                                    }
 
-                                                foreach (var action in pair.Value)
-                                                    action.Invoke(value);
-                                            }
+                                    if (actions != null)
+                                        foreach (var action in actions)
+                                            action?.Invoke(value);
                                 }
-                                else if (data.format == mpv_format.MPV_FORMAT_INT64)
+                                else if (data.format == mpv_format.MPV_FORMAT_INT64 && data.data != IntPtr.Zero)
                                 {
-                                    lock (IntPropChangeActions)
-                                        foreach (var pair in IntPropChangeActions)
-                                            if (pair.Key == data.name)
-                                            {
-                                                int value = Marshal.PtrToStructure<int>(data.data);
+                                    int value = unchecked((int)Marshal.ReadInt64(data.data));
+                                    Action<int>[] actions = null;
 
-                                                foreach (var action in pair.Value)
-                                                    action.Invoke(value);
-                                            }
+                                    lock (IntPropChangeActions)
+                                    {
+                                        if (IntPropChangeActions.TryGetValue(propName, out var list))
+                                            actions = list.ToArray();
+                                    }
+
+                                    if (actions != null)
+                                        foreach (var action in actions)
+                                            action?.Invoke(value);
                                 }
                                 else if (data.format == mpv_format.MPV_FORMAT_NONE)
                                 {
-                                    lock (PropChangeActions)
-                                        foreach (var pair in PropChangeActions)
-                                            if (pair.Key == data.name)
-                                                foreach (var action in pair.Value)
-                                                    action.Invoke();
-                                }
-                                else if (data.format == mpv_format.MPV_FORMAT_DOUBLE)
-                                {
-                                    lock (DoublePropChangeActions)
-                                        foreach (var pair in DoublePropChangeActions)
-                                            if (pair.Key == data.name)
-                                            {
-                                                double value = Marshal.PtrToStructure<double>(data.data);
+                                    Action[] actions = null;
 
-                                                foreach (var action in pair.Value)
-                                                    action.Invoke(value);
-                                            }
+                                    lock (PropChangeActions)
+                                    {
+                                        if (PropChangeActions.TryGetValue(propName, out var list))
+                                            actions = list.ToArray();
+                                    }
+
+                                    if (actions != null)
+                                        foreach (var action in actions)
+                                            action?.Invoke();
+                                }
+                                else if (data.format == mpv_format.MPV_FORMAT_DOUBLE && data.data != IntPtr.Zero)
+                                {
+                                    double value = Marshal.PtrToStructure<double>(data.data);
+                                    Action<double>[] actions = null;
+
+                                    lock (DoublePropChangeActions)
+                                    {
+                                        if (DoublePropChangeActions.TryGetValue(propName, out var list))
+                                            actions = list.ToArray();
+                                    }
+
+                                    if (actions != null)
+                                        foreach (var action in actions)
+                                            action?.Invoke(value);
                                 }
                             }
                             break;
@@ -222,18 +274,25 @@ namespace mpvnet
 
         void ProcessBluRayLogMessage(string msg)
         {
+            if (string.IsNullOrEmpty(msg))
+                return;
+
             lock (BluRayTitles)
             {
                 if (msg.Contains(" 0 duration: "))
                     BluRayTitles.Clear();
 
-                if (msg.Contains(" duration: "))
+                int marker = msg.IndexOf(" duration: ", StringComparison.Ordinal);
+                if (marker >= 0)
                 {
-                    int start = msg.IndexOf(" duration: ") + 11;
-                    BluRayTitles.Add(new TimeSpan(
-                        msg.Substring(start, 2).ToInt(),
-                        msg.Substring(start + 3, 2).ToInt(),
-                        msg.Substring(start + 6, 2).ToInt()));
+                    int start = marker + 11;
+                    if (start + 8 <= msg.Length)
+                    {
+                        BluRayTitles.Add(new TimeSpan(
+                            msg.Substring(start, 2).ToInt(),
+                            msg.Substring(start + 3, 2).ToInt(),
+                            msg.Substring(start + 6, 2).ToInt()));
+                    }
                 }
             }
         }

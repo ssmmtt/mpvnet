@@ -73,6 +73,9 @@ namespace mpvnet
 
         public AutoResetEvent ShutdownAutoResetEvent { get; } = new AutoResetEvent(false);
         public AutoResetEvent VideoSizeAutoResetEvent { get; } = new AutoResetEvent(false);
+        public ManualResetEventSlim MainEventLoopExited { get; } = new ManualResetEventSlim(true);
+        readonly object AutoSubPreferLock = new object();
+        readonly object LogoLock = new object();
         public IntPtr Handle { get; set; }
         public IntPtr NamedHandle { get; set; }
         public List<MediaTrack> MediaTracks { get; set; } = new List<MediaTrack>();
@@ -115,21 +118,18 @@ namespace mpvnet
 
         public void Init(IntPtr handle)
         {
-            ApplyShowMenuFix();
-
             Handle = mpv_create();
+
+            if (Handle == IntPtr.Zero)
+                throw new Exception("error mpv_create");
 
             var events = Enum.GetValues(typeof(mpv_event_id)).Cast<mpv_event_id>();
 
             foreach (mpv_event_id i in events)
-                mpv_request_event(Handle, i, 0);
+                if (i != mpv_event_id.MPV_EVENT_SHUTDOWN)
+                    mpv_request_event(Handle, i, 0);
 
             mpv_request_log_messages(Handle, "no");
-
-            App.RunTask(() => MainEventLoop());
-
-            if (Handle == IntPtr.Zero)
-                throw new Exception("error mpv_create");
 
             if (App.IsTerminalAttached)
             {
@@ -149,6 +149,8 @@ namespace mpvnet
             SetPropertyString("screenshot-directory", "~~desktop/");
             SetPropertyString("osd-playing-msg", "${media-title}");
             SetPropertyString("osc", "yes");
+            if (App.ShowLogo)
+                mpv_set_option_string(Handle, GetUtf8Bytes("script-opts-append"), GetUtf8Bytes("osc-idlescreen=no"));
             SetPropertyString("force-window", "yes");
             SetPropertyString("config-dir", ConfigFolder);
             SetPropertyString("config", "yes");
@@ -161,6 +163,15 @@ namespace mpvnet
 
             if (err < 0)
                 throw new Exception("mpv_initialize error" + BR2 + GetError(err) + BR);
+
+            if (App.ShowLogo)
+            {
+                CommandV("change-list", "script-opts", "append", "osc-idlescreen=no");
+                CommandV("script-message-to", "osc", "osc-idlescreen", "no");
+            }
+
+            MainEventLoopExited.Reset();
+            App.RunTask(() => MainEventLoop());
 
             string idle = GetPropertyString("idle");
             App.Exit = idle == "no" || idle == "once";
@@ -178,18 +189,24 @@ namespace mpvnet
             // this means Lua scripts that use idle might not work correctly
             SetPropertyString("idle", "yes");
 
-            ObservePropertyDouble("window-scale", value => WindowScaleMpv(value));
+            ObservePropertyDouble("window-scale", value => WindowScaleMpv?.Invoke(value));
           
             ObservePropertyString("path", value => Path = value);
 
             ObservePropertyBool("pause", value => {
                 Paused = value;
-                Pause();
+                Pause?.Invoke();
             });
 
             ObservePropertyInt("video-rotate", value => {
                 VideoRotate = value;
                 UpdateVideoSize("dwidth", "dheight");
+            });
+
+            ObserveProperty("osd-dimensions", () => {
+                if (PlaylistPos == -1 && Core.Shown &&
+                    MainForm.Instance != null && !MainForm.Instance.IsClosing)
+                    ShowLogo();
             });
 
             ObservePropertyInt("playlist-pos", value => {
@@ -221,46 +238,17 @@ namespace mpvnet
 
         public void Destroy()
         {
-            mpv_destroy(Handle);
-            mpv_destroy(NamedHandle);
-        }
+            MainEventLoopExited.Wait(2000);
 
-        void ApplyShowMenuFix()
-        {
-            if (App.Settings.ShowMenuFixApplied)
-                return;
+            IntPtr named = NamedHandle;
+            NamedHandle = IntPtr.Zero;
+            if (named != IntPtr.Zero)
+                mpv_destroy(named);
 
-            if (File.Exists(InputConfPath))
-            {
-                string content = File.ReadAllText(InputConfPath);
-
-                if (!content.Contains("script-message mpv.net show-menu") &&
-                    !content.Contains("script-message-to mpvnet show-menu"))
-
-                    File.WriteAllText(InputConfPath, BR + content.Trim() + BR +
-                        "MBTN_Right script-message-to mpvnet show-menu" + BR);
-            }
-
-            App.Settings.ShowMenuFixApplied = true;
-        }
-
-        void ApplyInputDefaultBindingsFix()
-        {
-            if (App.Settings.InputDefaultBindingsFixApplied)
-                return;
-
-            if (File.Exists(ConfPath))
-            {
-                string content = File.ReadAllText(ConfPath);
-
-                if (content.Contains("input-default-bindings = no"))
-                    File.WriteAllText(ConfPath, content.Replace("input-default-bindings = no", ""));
-
-                if (content.Contains("input-default-bindings=no"))
-                    File.WriteAllText(ConfPath, content.Replace("input-default-bindings=no", ""));
-            }
-
-            App.Settings.InputDefaultBindingsFixApplied = true;
+            IntPtr main = Handle;
+            Handle = IntPtr.Zero;
+            if (main != IntPtr.Zero)
+                mpv_destroy(main);
         }
 
         public void ProcessProperty(string name, string value)
@@ -290,7 +278,12 @@ namespace mpvnet
                 case "fullscreen": Fullscreen = value == "yes"; break;
                 case "gpu-api": GPUAPI = value; break;
                 case "keepaspect-window": KeepaspectWindow = value == "yes"; break;
-                case "screen": Screen = Convert.ToInt32(value); break;
+                case "screen":
+                    {
+                        if (int.TryParse(value, out int screen))
+                            Screen = screen;
+                    }
+                    break;
                 case "snap-window": SnapWindow = value == "yes"; break;
                 case "taskbar-progress": TaskbarProgress = value == "yes"; break;
                 case "vo": VO = value; break;
@@ -302,22 +295,12 @@ namespace mpvnet
                 AutofitLarger = 1;
         }
 
-        bool? _UseNewMsgModel;
-
-        public bool UseNewMsgModel {
-            get {
-                if (!_UseNewMsgModel.HasValue)
-                    _UseNewMsgModel = InputConfContent.Contains("script-message-to mpvnet");
-                return _UseNewMsgModel.Value;
-            }
-        }
-
         string _InputConfContent;
 
         public string InputConfContent {
             get {
                 if (_InputConfContent == null)
-                    _InputConfContent = File.ReadAllText(Core.InputConfPath);
+                    _InputConfContent = File.Exists(Core.InputConfPath) ? File.ReadAllText(Core.InputConfPath) : "";
                 return _InputConfContent;
             }
         }
@@ -334,28 +317,14 @@ namespace mpvnet
                         _ConfigFolder = Folder.AppData + "mpv.net";
 
                     if (!Directory.Exists(_ConfigFolder))
-                    {
-                        try {
-                            using (Process proc = new Process())
-                            {
-                                proc.StartInfo.UseShellExecute = false;
-                                proc.StartInfo.CreateNoWindow = true;
-                                proc.StartInfo.FileName = "powershell.exe";
-                                proc.StartInfo.Arguments = $@"-Command New-Item -Path '{_ConfigFolder}' -ItemType Directory";
-                                proc.Start();
-                                proc.WaitForExit();
-                            }
-                        } catch (Exception) {}
-
-                        if (!Directory.Exists(_ConfigFolder))
-                            Directory.CreateDirectory(_ConfigFolder);
-                    }
+                        Directory.CreateDirectory(_ConfigFolder);
 
                     _ConfigFolder = _ConfigFolder.AddSep();
 
-                    if (!File.Exists(_ConfigFolder + "input.conf"))
+                    string inputConfPath = _ConfigFolder + "input.conf";
+                    if (!File.Exists(inputConfPath))
                     {
-                        File.WriteAllText(_ConfigFolder + "input.conf", Properties.Resources.input_conf);
+                        File.WriteAllText(inputConfPath, Properties.Resources.input_conf);
 
                         if (!File.Exists(_ConfigFolder + "mpv.conf"))
                             File.WriteAllText(_ConfigFolder + "mpv.conf", Properties.Resources.mpv_conf);
@@ -370,10 +339,48 @@ namespace mpvnet
                             File.WriteAllText(scriptOptsPath + "osc.conf", content);
                         }
                     }
+                    else
+                    {
+                        EnsureEscExitsFullscreen(inputConfPath);
+                    }
                 }
 
                 return _ConfigFolder;
             }
+        }
+
+        public static void EnsureEscExitsFullscreen(string inputConfPath)
+        {
+            if (string.IsNullOrEmpty(inputConfPath) || !File.Exists(inputConfPath))
+                return;
+
+            try
+            {
+                string[] lines = File.ReadAllLines(inputConfPath);
+                var updated = new List<string>(lines.Length + 1);
+                bool changed = false;
+
+                foreach (string line in lines)
+                {
+                    string trimmed = line.Trim();
+                    if (!trimmed.StartsWith("#") &&
+                        Regex.IsMatch(trimmed, @"^esc[ \t]+quit([ \t]+#.*)?$", RegexOptions.IgnoreCase))
+                    {
+                        changed = true;
+                        updated.Add("ESC         set fullscreen no                   #menu: Exit Fullscreen");
+                        int menuIdx = trimmed.IndexOf("#menu:", StringComparison.OrdinalIgnoreCase);
+                        if (menuIdx >= 0)
+                            updated.Add("_           quit                                " + trimmed.Substring(menuIdx));
+                        continue;
+                    }
+
+                    updated.Add(line);
+                }
+
+                if (changed)
+                    File.WriteAllText(inputConfPath, string.Join(BR, updated) + BR);
+            }
+            catch { }
         }
 
         Dictionary<string, string> _Conf;
@@ -382,8 +389,6 @@ namespace mpvnet
             get {
                 if (_Conf == null)
                 {
-                    ApplyInputDefaultBindingsFix();
-
                     _Conf = new Dictionary<string, string>();
 
                     if (File.Exists(ConfPath))
@@ -496,6 +501,9 @@ namespace mpvnet
 
         public void Command(string command)
         {
+            if (Handle == IntPtr.Zero || string.IsNullOrEmpty(command))
+                return;
+
             mpv_error err = mpv_command_string(Handle, command);
             if (err < 0)
                 HandleError(err, "error executing command: " + command);
@@ -503,25 +511,39 @@ namespace mpvnet
 
         public void CommandV(params string[] args)
         {
+            if (Handle == IntPtr.Zero || args == null || args.Length == 0)
+                return;
+
             int count = args.Length + 1;
             IntPtr[] pointers = new IntPtr[count];
-            IntPtr rootPtr = Marshal.AllocHGlobal(IntPtr.Size * count);
+            IntPtr rootPtr = IntPtr.Zero;
+            mpv_error err;
 
-            for (int index = 0; index < args.Length; index++)
+            try
             {
-                var bytes = GetUtf8Bytes(args[index]);
-                IntPtr ptr = Marshal.AllocHGlobal(bytes.Length);
-                Marshal.Copy(bytes, 0, ptr, bytes.Length);
-                pointers[index] = ptr;
+                rootPtr = Marshal.AllocHGlobal(IntPtr.Size * count);
+
+                for (int index = 0; index < args.Length; index++)
+                {
+                    var bytes = GetUtf8Bytes(args[index]);
+                    IntPtr ptr = Marshal.AllocHGlobal(bytes.Length);
+                    Marshal.Copy(bytes, 0, ptr, bytes.Length);
+                    pointers[index] = ptr;
+                }
+
+                Marshal.Copy(pointers, 0, rootPtr, count);
+                err = mpv_command(Handle, rootPtr);
+            }
+            finally
+            {
+                for (int index = 0; index < args.Length; index++)
+                    if (pointers[index] != IntPtr.Zero)
+                        Marshal.FreeHGlobal(pointers[index]);
+
+                if (rootPtr != IntPtr.Zero)
+                    Marshal.FreeHGlobal(rootPtr);
             }
 
-            Marshal.Copy(pointers, 0, rootPtr, count);
-            mpv_error err = mpv_command(Handle, rootPtr);
-
-            foreach (IntPtr ptr in pointers)
-                Marshal.FreeHGlobal(ptr);
-
-            Marshal.FreeHGlobal(rootPtr);
             if (err < 0)
                 HandleError(err, "error executing command: " + string.Join("\n", args));
         }
@@ -531,57 +553,79 @@ namespace mpvnet
             if (value == null)
                 return "";
 
-            if (!value.Contains("${"))
+            if (!value.Contains("${") || Handle == IntPtr.Zero)
                 return value;
 
             string[] args = { "expand-text", value };
             int count = args.Length + 1;
             IntPtr[] pointers = new IntPtr[count];
-            IntPtr rootPtr = Marshal.AllocHGlobal(IntPtr.Size * count);
+            IntPtr rootPtr = IntPtr.Zero;
+            IntPtr resultNodePtr = IntPtr.Zero;
 
-            for (int index = 0; index < args.Length; index++)
+            try
             {
-                var bytes = GetUtf8Bytes(args[index]);
-                IntPtr ptr = Marshal.AllocHGlobal(bytes.Length);
-                Marshal.Copy(bytes, 0, ptr, bytes.Length);
-                pointers[index] = ptr;
+                rootPtr = Marshal.AllocHGlobal(IntPtr.Size * count);
+
+                for (int index = 0; index < args.Length; index++)
+                {
+                    var bytes = GetUtf8Bytes(args[index]);
+                    IntPtr ptr = Marshal.AllocHGlobal(bytes.Length);
+                    Marshal.Copy(bytes, 0, ptr, bytes.Length);
+                    pointers[index] = ptr;
+                }
+
+                Marshal.Copy(pointers, 0, rootPtr, count);
+                resultNodePtr = Marshal.AllocHGlobal(Marshal.SizeOf<mpv_node>());
+                mpv_error err = mpv_command_ret(Handle, rootPtr, resultNodePtr);
+
+                if (err < 0)
+                {
+                    HandleError(err, "error executing command: " + string.Join("\n", args));
+                    return "property expansion error";
+                }
+
+                mpv_node resultNode = Marshal.PtrToStructure<mpv_node>(resultNodePtr);
+                string ret = resultNode.format == mpv_format.MPV_FORMAT_STRING
+                    ? ConvertFromUtf8(resultNode.str)
+                    : "";
+                mpv_free_node_contents(resultNodePtr);
+                return ret;
             }
-
-            Marshal.Copy(pointers, 0, rootPtr, count);
-            IntPtr resultNodePtr = Marshal.AllocHGlobal(16);
-            mpv_error err = mpv_command_ret(Handle, rootPtr, resultNodePtr);
-
-            foreach (IntPtr ptr in pointers)
-                Marshal.FreeHGlobal(ptr);
-
-            Marshal.FreeHGlobal(rootPtr);
-
-            if (err < 0)
+            finally
             {
-                HandleError(err, "error executing command: " + string.Join("\n", args));
-                Marshal.FreeHGlobal(resultNodePtr);
-                return "property expansion error";
-            }
+                for (int index = 0; index < args.Length; index++)
+                    if (pointers[index] != IntPtr.Zero)
+                        Marshal.FreeHGlobal(pointers[index]);
 
-            mpv_node resultNode = Marshal.PtrToStructure<mpv_node>(resultNodePtr);
-            string ret = ConvertFromUtf8(resultNode.str);
-            mpv_free_node_contents(resultNodePtr);
-            Marshal.FreeHGlobal(resultNodePtr);
-            return ret;
+                if (rootPtr != IntPtr.Zero)
+                    Marshal.FreeHGlobal(rootPtr);
+
+                if (resultNodePtr != IntPtr.Zero)
+                    Marshal.FreeHGlobal(resultNodePtr);
+            }
         }
 
         public bool GetPropertyBool(string name)
         {
+            if (Handle == IntPtr.Zero)
+                return false;
+
             mpv_error err = mpv_get_property(Handle, GetUtf8Bytes(name),
-                mpv_format.MPV_FORMAT_FLAG, out IntPtr lpBuffer);
+                mpv_format.MPV_FORMAT_FLAG, out int value);
             if (err < 0)
+            {
                 HandleError(err, "error getting property: " + name);
-            return lpBuffer.ToInt32() != 0;
+                return false;
+            }
+            return value != 0;
         }
 
         public void SetPropertyBool(string name, bool value)
         {
-            long val = value ? 1 : 0;
+            if (Handle == IntPtr.Zero)
+                return;
+
+            int val = value ? 1 : 0;
             mpv_error err = mpv_set_property(Handle, GetUtf8Bytes(name), mpv_format.MPV_FORMAT_FLAG, ref val);
             if (err < 0)
                 HandleError(err, $"error setting property: {name} = {value}");
@@ -589,15 +633,25 @@ namespace mpvnet
 
         public int GetPropertyInt(string name)
         {
+            if (Handle == IntPtr.Zero)
+                return 0;
+
             mpv_error err = mpv_get_property(Handle, GetUtf8Bytes(name),
-                mpv_format.MPV_FORMAT_INT64, out IntPtr lpBuffer);
-            if (err < 0 && App.DebugMode)
-                HandleError(err, "error getting property: " + name);
-            return lpBuffer.ToInt32();
+                mpv_format.MPV_FORMAT_INT64, out long value);
+            if (err < 0)
+            {
+                if (App.DebugMode)
+                    HandleError(err, "error getting property: " + name);
+                return 0;
+            }
+            return unchecked((int)value);
         }
 
         public void SetPropertyInt(string name, int value)
         {
+            if (Handle == IntPtr.Zero)
+                return;
+
             long val = value;
             mpv_error err = mpv_set_property(Handle, GetUtf8Bytes(name), mpv_format.MPV_FORMAT_INT64, ref val);
             if (err < 0)
@@ -606,6 +660,9 @@ namespace mpvnet
 
         public void SetPropertyLong(string name, long value)
         {
+            if (Handle == IntPtr.Zero)
+                return;
+
             mpv_error err = mpv_set_property(Handle, GetUtf8Bytes(name), mpv_format.MPV_FORMAT_INT64, ref value);
             if (err < 0)
                 HandleError(err, $"error setting property: {name} = {value}");
@@ -613,24 +670,40 @@ namespace mpvnet
 
         public long GetPropertyLong(string name)
         {
+            if (Handle == IntPtr.Zero)
+                return 0;
+
             mpv_error err = mpv_get_property(Handle, GetUtf8Bytes(name),
-                mpv_format.MPV_FORMAT_INT64, out IntPtr lpBuffer);
+                mpv_format.MPV_FORMAT_INT64, out long value);
             if (err < 0)
+            {
                 HandleError(err, "error getting property: " + name);
-            return lpBuffer.ToInt64();
+                return 0;
+            }
+            return value;
         }
 
         public double GetPropertyDouble(string name, bool handleError = true)
         {
+            if (Handle == IntPtr.Zero)
+                return 0;
+
             mpv_error err = mpv_get_property(Handle, GetUtf8Bytes(name),
                 mpv_format.MPV_FORMAT_DOUBLE, out double value);
-            if (err < 0 && handleError && App.DebugMode)
-                HandleError(err, "error getting property: " + name);
+            if (err < 0)
+            {
+                if (handleError && App.DebugMode)
+                    HandleError(err, "error getting property: " + name);
+                return 0;
+            }
             return value;
         }
 
         public void SetPropertyDouble(string name, double value)
         {
+            if (Handle == IntPtr.Zero)
+                return;
+
             double val = value;
             mpv_error err = mpv_set_property(Handle, GetUtf8Bytes(name), mpv_format.MPV_FORMAT_DOUBLE, ref val);
             if (err < 0)
@@ -639,6 +712,9 @@ namespace mpvnet
 
         public string GetPropertyString(string name)
         {
+            if (Handle == IntPtr.Zero)
+                return "";
+
             mpv_error err = mpv_get_property(Handle, GetUtf8Bytes(name),
                 mpv_format.MPV_FORMAT_STRING, out IntPtr lpBuffer);
 
@@ -657,14 +733,19 @@ namespace mpvnet
 
         public void SetPropertyString(string name, string value)
         {
-            byte[] bytes = GetUtf8Bytes(value);
-            mpv_error err = mpv_set_property(Handle, GetUtf8Bytes(name), mpv_format.MPV_FORMAT_STRING, ref bytes);
+            if (Handle == IntPtr.Zero)
+                return;
+
+            mpv_error err = mpv_set_property_string(Handle, GetUtf8Bytes(name), GetUtf8Bytes(value));
             if (err < 0)
                 HandleError(err, $"error setting property: {name} = {value}");
         }
 
         public string GetPropertyOsdString(string name)
         {
+            if (Handle == IntPtr.Zero)
+                return "";
+
             mpv_error err = mpv_get_property(Handle, GetUtf8Bytes(name),
                 mpv_format.MPV_FORMAT_OSD_STRING, out IntPtr lpBuffer);
 
@@ -785,35 +866,65 @@ namespace mpvnet
         public void ShowLogo()
         {
             if (!App.ShowLogo || MainForm.Instance == null || MainForm.Instance.IsClosing ||
-                !Core.Shown || Core.Handle == IntPtr.Zero)
+                MainForm.Instance.IsDisposed || !Core.Shown || Core.Handle == IntPtr.Zero)
                 return;
 
-            bool december = DateTime.Now.Month == 12;
-            Rectangle cr = MainForm.Instance.ClientRectangle;
-            int len = Convert.ToInt32(cr.Height / (december ? 4.5 : 5));
-
-            if (len < 16 || cr.Height < 16)
-                return;
-
-            using (Bitmap bmp = new Bitmap(len, len))
+            lock (LogoLock)
             {
+                if (!App.ShowLogo || PlaylistPos != -1 || Core.Handle == IntPtr.Zero ||
+                    MainForm.Instance == null || MainForm.Instance.IsClosing || MainForm.Instance.IsDisposed)
+                    return;
+
+                int w = GetPropertyInt("osd-width");
+                int h = GetPropertyInt("osd-height");
+
+                if (w < 16 || h < 16)
+                {
+                    try
+                    {
+                        Rectangle cr = MainForm.Instance.ClientRectangle;
+                        w = cr.Width;
+                        h = cr.Height;
+                    }
+                    catch { return; }
+                }
+
+                if (w < 16 || h < 16)
+                    return;
+
+                bool showSanta = DateTime.Now.Month == 12 && App.ShowSantaLogo;
+                int minSide = Math.Min(w, h);
+                int len = Convert.ToInt32(minSide / (showSanta ? 4.2 : 4.8));
+                len = Math.Max(16, Math.Min(len, minSide - 8));
+
+                using (Bitmap bmp = new Bitmap(len, len, PixelFormat.Format32bppPArgb))
                 using (Graphics gx = Graphics.FromImage(bmp))
+                using (Bitmap bmp2 = showSanta ? Properties.Resources.mpvnet_santa : Properties.Resources.mpvnet)
                 {
                     gx.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    gx.Clear(Color.Black);
+                    gx.Clear(Color.Transparent);
                     Rectangle rect = new Rectangle(0, 0, len, len);
-                    Bitmap bmp2 = (december && App.ShowSantaLogo) ? Properties.Resources.mpvnet_santa : Properties.Resources.mpvnet;
                     gx.DrawImage(bmp2, rect);
                     BitmapData bd = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
-                    int x = Convert.ToInt32((cr.Width - len) / (december ? 1.95 : 2));
-                    int y = Convert.ToInt32((cr.Height - len) / 2.0 * (december ? 0.85 : 0.9));
-                    CommandV("overlay-add", "0", $"{x}", $"{y}", "&" + bd.Scan0.ToInt64().ToString(), "0", "bgra", bd.Width.ToString(), bd.Height.ToString(), bd.Stride.ToString());
-                    bmp.UnlockBits(bd);
+                    try
+                    {
+                        int x = (w - len) / 2;
+                        int y = (h - len) / 2;
+                        CommandV("overlay-add", "0", $"{x}", $"{y}", "&" + bd.Scan0.ToInt64().ToString(), "0", "bgra", bd.Width.ToString(), bd.Height.ToString(), bd.Stride.ToString());
+                    }
+                    finally
+                    {
+                        bmp.UnlockBits(bd);
+                    }
                 }
             }
         }
 
-        void HideLogo() => Command("overlay-remove 0");
+        void HideLogo()
+        {
+            lock (LogoLock)
+                Command("overlay-remove 0");
+        }
 
         // Auto-prefer only once per path per process (manual choice wins until quit saves watch-later).
         readonly HashSet<string> AutoSubPreferTried =
@@ -828,8 +939,11 @@ namespace mpvnet
                 if (string.IsNullOrEmpty(path))
                     return;
 
-                if (!AutoSubPreferTried.Add(path))
-                    return;
+                lock (AutoSubPreferLock)
+                {
+                    if (!AutoSubPreferTried.Add(path))
+                        return;
+                }
 
                 if (SubtitleTrackUi.WatchLaterHasSid(ConfigFolder, path))
                     return;
@@ -874,18 +988,41 @@ namespace mpvnet
 
         public static string GetShortcutTarget(string path)
         {
-            Type t = Type.GetTypeFromProgID("WScript.Shell");
-            dynamic sh = Activator.CreateInstance(t);
-            return sh.CreateShortcut(path).TargetPath;
+            object shell = null;
+            object shortcut = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                if (t == null)
+                    return path;
+
+                shell = Activator.CreateInstance(t);
+                dynamic sh = shell;
+                shortcut = sh.CreateShortcut(path);
+                dynamic sc = shortcut;
+                string target = sc.TargetPath as string;
+                return string.IsNullOrEmpty(target) ? path : target;
+            }
+            catch
+            {
+                return path;
+            }
+            finally
+            {
+                if (shortcut != null && Marshal.IsComObject(shortcut))
+                    Marshal.FinalReleaseComObject(shortcut);
+                if (shell != null && Marshal.IsComObject(shell))
+                    Marshal.FinalReleaseComObject(shell);
+            }
         }
 
-        public void RaiseScaleWindow(float value) => ScaleWindow(value);
+        public void RaiseScaleWindow(float value) => ScaleWindow?.Invoke(value);
 
-        public void RaiseMoveWindow(string value) => MoveWindow(value);
+        public void RaiseMoveWindow(string value) => MoveWindow?.Invoke(value);
         
-        public void RaiseWindowScaleNET(float value) => WindowScaleNET(value);
+        public void RaiseWindowScaleNET(float value) => WindowScaleNET?.Invoke(value);
         
-        public void RaiseShowMenu() => ShowMenu();
+        public void RaiseShowMenu() => ShowMenu?.Invoke();
 
         // ponytail: MediaInfo/File.Exists on WebDAV/mapped drives can stall for minutes.
         // Never hold MediaTracksLock during that I/O — UpdateMenu runs on the UI thread and
@@ -928,9 +1065,18 @@ namespace mpvnet
                 {
                     string[] ignore = { "builtin-pseudo-gui", "encoding", "libmpv", "pseudo-gui", "default" };
                     string profileList = Core.GetPropertyString("profile-list");
-                    var json = profileList.FromJson<List<Dictionary<string, object>>>();
-                    _ProfileNames = json.Select(i => i["name"].ToString())
-                                        .Where(i => !ignore.Contains(i)).ToArray();
+                    var json = string.IsNullOrWhiteSpace(profileList)
+                        ? null
+                        : profileList.FromJson<List<Dictionary<string, object>>>();
+
+                    if (json == null)
+                        return new string[0];
+
+                    _ProfileNames = json
+                        .Where(i => i != null && i.ContainsKey("name") && i["name"] != null)
+                        .Select(i => i["name"].ToString())
+                        .Where(i => !ignore.Contains(i))
+                        .ToArray();
                 }
 
                 return _ProfileNames;

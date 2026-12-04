@@ -6,7 +6,11 @@ public class Taskbar
 {
     public IntPtr Handle { get; set; }
 
-    public Taskbar(IntPtr handle) => Handle = handle;
+    public Taskbar(IntPtr handle)
+    {
+        Handle = handle;
+        Instance.HrInit();
+    }
  
     ITaskbarList3 Instance = (ITaskbarList3)new TaskBarCommunication();
 
@@ -41,6 +45,19 @@ public class Taskbar
 
     public void SetValue(double progressValue, double progressMax)
     {
+        if (double.IsNaN(progressValue) || double.IsInfinity(progressValue) ||
+            double.IsNaN(progressMax) || double.IsInfinity(progressMax) ||
+            progressMax <= 0)
+        {
+            Instance.SetProgressState(Handle, TaskbarStates.NoProgress);
+            return;
+        }
+
+        if (progressValue < 0)
+            progressValue = 0;
+        else if (progressValue > progressMax)
+            progressValue = progressMax;
+
         Instance.SetProgressValue(Handle, (ulong)progressValue, (ulong)progressMax);
     }
 }

@@ -112,7 +112,7 @@ namespace mpvnet
                 int bottom = workingArea.Bottom;
 
                 left += rect.Left - dwmRect.Left;
-                top -= rect.Top - dwmRect.Top;
+                top += rect.Top - dwmRect.Top;
                 right -= dwmRect.Right - rect.Right;
                 bottom -= dwmRect.Bottom - rect.Bottom;
 
@@ -162,12 +162,12 @@ namespace mpvnet
             }
         }
 
-        [StructLayout(LayoutKind.Sequential)]
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct COPYDATASTRUCT
         {
             public IntPtr dwData;
             public int cbData;
-            [MarshalAs(UnmanagedType.LPTStr)]
+            [MarshalAs(UnmanagedType.LPWStr)]
             public string lpData;
         }
 
@@ -214,7 +214,17 @@ namespace mpvnet
                 return GetDpiForWindow(hwnd);
             else
                 using (Graphics gx = Graphics.FromHwnd(hwnd))
-                    return GetDeviceCaps(gx.GetHdc(), 88 /*LOGPIXELSX*/);
+                {
+                    IntPtr hdc = gx.GetHdc();
+                    try
+                    {
+                        return GetDeviceCaps(hdc, 88 /*LOGPIXELSX*/);
+                    }
+                    finally
+                    {
+                        gx.ReleaseHdc(hdc);
+                    }
+                }
         }
     }
 }

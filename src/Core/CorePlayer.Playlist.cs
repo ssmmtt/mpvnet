@@ -74,10 +74,9 @@ namespace mpvnet
 
                     if (!arg.Contains("="))
                     {
-                        if (arg.Contains("--no-"))
+                        if (arg.StartsWith("--no-"))
                         {
-                            arg = arg.Replace("--no-", "--");
-                            arg += "=no";
+                            arg = "--" + arg.Substring(5) + "=no";
                         }
                         else
                             arg += "=yes";
@@ -143,16 +142,18 @@ namespace mpvnet
         }
 
         public DateTime LastLoad;
+        volatile bool _allowAutoLoadFolder = true;
 
-        public void LoadFiles(string[] files, bool loadFolder, bool append)
+        public void LoadFiles(string[] files, bool loadFolder, bool append, bool allowDebounce = true)
         {
             if (files is null || files.Length == 0)
                 return;
 
-            if ((DateTime.Now - LastLoad).TotalMilliseconds < 1000)
+            if (allowDebounce && (DateTime.Now - LastLoad).TotalMilliseconds < 1000)
                 append = true;
 
             LastLoad = DateTime.Now;
+            _allowAutoLoadFolder = loadFolder;
 
             for (int i = 0; i < files.Length; i++)
             {
@@ -168,15 +169,18 @@ namespace mpvnet
 
                 string ext = file.Ext();
 
-                switch (ext)
+                if (ext == "lnk")
                 {
-                    case "avs": LoadAviSynth(); break;
-                    case "lnk": file = GetShortcutTarget(file); break;
+                    file = ConvertFilePath(GetShortcutTarget(file));
+                    ext = file.Ext();
                 }
+
+                if (ext == "avs")
+                    LoadAviSynth();
 
                 if (ext == "iso")
                     LoadISO(file);
-                else if(SubtitleTypes.Contains(ext))
+                else if (SubtitleTypes.Contains(ext))
                     CommandV("sub-add", file);
                 else if (!IsMediaExtension(ext) && !file.Contains("://") && Directory.Exists(file) &&
                     File.Exists(System.IO.Path.Combine(file, "BDMV\\index.bdmv")))
@@ -226,13 +230,13 @@ namespace mpvnet
                         Command("stop");
                         Thread.Sleep(500);
                         SetPropertyString("bluray-device", path);
-                        LoadFiles(new[] { @"bd://" }, false, false);
+                        LoadFiles(new[] { @"bd://" }, false, false, false);
                         break;
                     case System.Windows.MessageBoxResult.No:
                         Command("stop");
                         Thread.Sleep(500);
                         SetPropertyString("dvd-device", path);
-                        LoadFiles(new[] { @"dvd://" }, false, false);
+                        LoadFiles(new[] { @"dvd://" }, false, false, false);
                         break;
                 }
             }
@@ -241,7 +245,7 @@ namespace mpvnet
                 Command("stop");
                 Thread.Sleep(500);
                 SetPropertyString("bluray-device", path);
-                LoadFiles(new[] { @"bd://" }, false, false);
+                LoadFiles(new[] { @"bd://" }, false, false, false);
             }
         }
 
@@ -250,15 +254,15 @@ namespace mpvnet
             Core.Command("stop");
             Thread.Sleep(500);
 
-            if (Directory.Exists(path + "\\BDMV"))
+            if (Directory.Exists(System.IO.Path.Combine(path, "BDMV")))
             {
                 Core.SetPropertyString("bluray-device", path);
-                Core.LoadFiles(new[] { @"bd://" }, false, false);
+                Core.LoadFiles(new[] { @"bd://" }, false, false, false);
             }
             else
             {
                 Core.SetPropertyString("dvd-device", path);
-                Core.LoadFiles(new[] { @"dvd://" }, false, false);
+                Core.LoadFiles(new[] { @"dvd://" }, false, false, false);
             }
         }
 
@@ -266,30 +270,38 @@ namespace mpvnet
 
         public void LoadFolder()
         {
-            if (!App.AutoLoadFolder || Control.ModifierKeys.HasFlag(Keys.Shift))
+            if (!App.AutoLoadFolder || !_allowAutoLoadFolder || Control.ModifierKeys.HasFlag(Keys.Shift))
                 return;
 
             Thread.Sleep(1000);
 
             lock (LoadFolderLockObject)
             {
+                if (!App.AutoLoadFolder || !_allowAutoLoadFolder)
+                    return;
+
                 string path = GetPropertyString("path");
+
+                if (string.IsNullOrEmpty(path) || IsRemotePath(path))
+                    return;
+
+                path = ConvertFilePath(path);
 
                 if (!File.Exists(path) || GetPropertyInt("playlist-count") != 1)
                     return;
 
-                string dir = Environment.CurrentDirectory;
+                string dir = System.IO.Path.GetDirectoryName(path);
+                if (string.IsNullOrEmpty(dir))
+                    dir = Environment.CurrentDirectory;
 
-                if (path.Contains(":/") && !path.Contains("://"))
-                    path = path.Replace("/", "\\");
-
-                if (path.Contains("\\"))
-                    dir = System.IO.Path.GetDirectoryName(path);
+                if (!Directory.Exists(dir))
+                    return;
 
                 List<string> files = GetMediaFiles(Directory.GetFiles(dir)).ToList();
                 files.Sort(new StringLogicalComparer());
-                int index = files.IndexOf(path);
-                files.Remove(path);
+                int index = files.FindIndex(f => string.Equals(f, path, StringComparison.OrdinalIgnoreCase));
+                if (index >= 0)
+                    files.RemoveAt(index);
 
                 foreach (string i in files)
                     CommandV("loadfile", i, "append");

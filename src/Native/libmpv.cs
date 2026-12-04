@@ -45,10 +45,19 @@ public class libmpv
     public static extern mpv_error mpv_get_property(IntPtr mpvHandle, byte[] name, mpv_format format, out IntPtr data);
 
     [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern mpv_error mpv_get_property(IntPtr mpvHandle, byte[] name, mpv_format format, out int data);
+
+    [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern mpv_error mpv_get_property(IntPtr mpvHandle, byte[] name, mpv_format format, out long data);
+
+    [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
     public static extern mpv_error mpv_get_property(IntPtr mpvHandle, byte[] name, mpv_format format, out double data);
 
     [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
-    public static extern mpv_error mpv_set_property(IntPtr mpvHandle, byte[] name, mpv_format format, ref byte[] data);
+    public static extern mpv_error mpv_set_property_string(IntPtr mpvHandle, byte[] name, byte[] data);
+
+    [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern mpv_error mpv_set_property(IntPtr mpvHandle, byte[] name, mpv_format format, ref int data);
 
     [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
     public static extern mpv_error mpv_set_property(IntPtr mpvHandle, byte[] name, mpv_format format, ref long data);
@@ -183,7 +192,7 @@ public class libmpv
     [StructLayout(LayoutKind.Sequential)]
     public struct mpv_event_property
     {
-        public string name;
+        public IntPtr name;
         public mpv_format format;
         public IntPtr data;
     }
@@ -209,6 +218,9 @@ public class libmpv
 
     public static string[] ConvertFromUtf8Strings(IntPtr utf8StringArray, int stringCount)
     {
+        if (utf8StringArray == IntPtr.Zero || stringCount <= 0)
+            return new string[0];
+
         IntPtr[] intPtrArray = new IntPtr[stringCount];
         string[] stringArray = new string[stringCount];
         Marshal.Copy(utf8StringArray, intPtrArray, 0, stringCount);
@@ -221,6 +233,9 @@ public class libmpv
 
     public static string ConvertFromUtf8(IntPtr nativeUtf8)
     {
+        if (nativeUtf8 == IntPtr.Zero)
+            return "";
+
         int len = 0;
 
         while (Marshal.ReadByte(nativeUtf8, len) != 0)
@@ -233,5 +248,5 @@ public class libmpv
 
     public static string GetError(mpv_error err) => ConvertFromUtf8(mpv_error_string(err));
 
-    public static byte[] GetUtf8Bytes(string s) => Encoding.UTF8.GetBytes(s + "\0");
+    public static byte[] GetUtf8Bytes(string s) => Encoding.UTF8.GetBytes((s ?? "") + "\0");
 }

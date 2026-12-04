@@ -14,14 +14,12 @@ namespace mpvnet
     [Serializable()]
     public class AppSettings
     {
-        public bool InputDefaultBindingsFixApplied;
-        public bool ShowMenuFixApplied;
         public int Volume = 70;
         public List<string> RecentFiles = new List<string>();
         public Point WindowLocation;
         public Point WindowPosition;
         public Size WindowSize;
-        public string ConfigEditorSearch = "Video:";
+        public string ConfigEditorSearch = "";
         public string Mute = "no";
     }
 

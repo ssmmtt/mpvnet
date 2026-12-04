@@ -12,7 +12,57 @@ namespace mpvnet
 {
     public static class App
     {
+        static readonly object TempFilesLock = new object();
+        public static readonly object RecentFilesLock = new object();
         public static List<string> TempFiles { get; } = new List<string>();
+
+        public static void AddTempFile(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return;
+
+            lock (TempFilesLock)
+                TempFiles.Add(path);
+        }
+
+        public static void AddRecentFile(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return;
+
+            lock (RecentFilesLock)
+            {
+                var recent = Settings.RecentFiles;
+                for (int i = recent.Count - 1; i >= 0; i--)
+                {
+                    if (string.Equals(recent[i], path, StringComparison.OrdinalIgnoreCase))
+                        recent.RemoveAt(i);
+                }
+
+                if (RecentCount <= 0)
+                {
+                    recent.Clear();
+                    return;
+                }
+
+                recent.Insert(0, path);
+
+                while (recent.Count > RecentCount)
+                    recent.RemoveAt(recent.Count - 1);
+            }
+        }
+
+        public static List<string> GetRecentFilesSnapshot()
+        {
+            lock (RecentFilesLock)
+                return new List<string>(Settings.RecentFiles);
+        }
+
+        public static void ClearRecentFiles()
+        {
+            lock (RecentFilesLock)
+                Settings.RecentFiles.Clear();
+        }
 
         public static string ConfPath { get => Core.ConfigFolder + "mpvnet.conf"; }
         public static string ProcessInstance { get; set; } = "single";
@@ -117,22 +167,16 @@ namespace mpvnet
 
         public static void UpdateWpfColors()
         {
+            if (System.Windows.Application.Current == null || Theme.Current == null)
+                return;
+
             var dic = System.Windows.Application.Current.Resources;
 
-            dic.Remove("BorderColor");
-            dic.Add("BorderColor", Theme.Current.GetColor("menu-highlight"));
-
-            dic.Remove("RegionColor");
-            dic.Add("RegionColor", Theme.Current.GetColor("menu-background"));
-
-            dic.Remove("SecondaryRegionColor");
-            dic.Add("SecondaryRegionColor", Theme.Current.GetColor("menu-highlight"));
-
-            dic.Remove("PrimaryTextColor");
-            dic.Add("PrimaryTextColor", Theme.Current.GetColor("menu-foreground"));
-
-            dic.Remove("HighlightColor");
-            dic.Add("HighlightColor", Theme.Current.GetColor("highlight"));
+            dic["BorderColor"] = Theme.Current.GetColor("menu-highlight");
+            dic["RegionColor"] = Theme.Current.GetColor("menu-background");
+            dic["SecondaryRegionColor"] = Theme.Current.GetColor("menu-highlight");
+            dic["PrimaryTextColor"] = Theme.Current.GetColor("menu-foreground");
+            dic["HighlightColor"] = Theme.Current.GetColor("highlight");
         }
 
         public static void RunTask(Action action)
@@ -147,25 +191,38 @@ namespace mpvnet
             });
         }
 
-        public static string Version => "Copyright (C) 2000-2022 mpv.net/mpv/mplayer\n" +
-            $"mpv.net {Application.ProductVersion}" + GetLastWriteTime(Application.ExecutablePath) + "\n" +
-            $"{Core.GetPropertyString("mpv-version")}" + GetLastWriteTime(Folder.Startup + "libmpv-2.dll") + "\n" +
-            $"ffmpeg {Core.GetPropertyString("ffmpeg-version")}\n" +
-            $"MediaInfo {FileVersionInfo.GetVersionInfo(Path.Combine(Application.StartupPath, "MediaInfo.dll")).FileVersion}" +
-            GetLastWriteTime(Path.Combine(Application.StartupPath , "MediaInfo.dll")) + "\nGPL v2 License";
+        public static string Version
+        {
+            get
+            {
+                string mediaInfoPath = Path.Combine(Application.StartupPath, "MediaInfo.dll");
+                string mediaInfoLine = File.Exists(mediaInfoPath)
+                    ? $"MediaInfo {FileVersionInfo.GetVersionInfo(mediaInfoPath).FileVersion}{GetLastWriteTime(mediaInfoPath)}"
+                    : "MediaInfo (not found)";
+
+                return "Copyright (C) 2000-2022 mpv.net/mpv/mplayer\n" +
+                    $"mpv.net {Application.ProductVersion}" + GetLastWriteTime(Application.ExecutablePath) + "\n" +
+                    $"{Core.GetPropertyString("mpv-version")}" + GetLastWriteTime(Folder.Startup + "libmpv-2.dll") + "\n" +
+                    $"ffmpeg {Core.GetPropertyString("ffmpeg-version")}\n" +
+                    mediaInfoLine + "\nGPL v2 License";
+            }
+        }
 
         static string GetLastWriteTime(string path)
         {
-            if (IsStoreVrsion)
+            if (IsStoreVersion || !File.Exists(path))
                 return "";
 
             return $" ({File.GetLastWriteTime(path).ToShortDateString()})";
         }
 
-        static bool IsStoreVrsion => Application.StartupPath.Contains("FrankSkare.mpv.net");
+        static bool IsStoreVersion => Application.StartupPath.Contains("FrankSkare.mpv.net");
 
         public static void ShowException(object obj)
         {
+            if (obj == null)
+                return;
+
             if (IsTerminalAttached)
                 Terminal.WriteError(obj.ToString());
             else
@@ -182,10 +239,18 @@ namespace mpvnet
             if (action == null)
                 return;
 
-            if (MainForm.Instance == null)
+            MainForm form = MainForm.Instance;
+            if (form == null || form.IsDisposed || !form.IsHandleCreated)
                 action.Invoke();
             else
-                MainForm.Instance.BeginInvoke(action);
+            {
+                try
+                {
+                    form.BeginInvoke(action);
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }
         }
 
         public static void ShowInfo(string msg)
@@ -228,19 +293,50 @@ namespace mpvnet
 
         static void Core_Shutdown()
         {
-            Settings.Volume = Core.GetPropertyInt("volume");
-            Settings.Mute = Core.GetPropertyString("mute");
+            try
+            {
+                Settings.Volume = Core.GetPropertyInt("volume");
+                Settings.Mute = Core.GetPropertyString("mute");
+            }
+            catch (Exception ex)
+            {
+                Terminal.WriteError(ex.ToString());
+            }
 
             if (RememberSpeed)
             {
-                double speed = SpeedBoosting ? SpeedBeforeBoost : Core.GetPropertyDouble("speed");
-                SpeedPersistence.Write(Core.ConfPath, speed);
+                try
+                {
+                    double speed = SpeedBoosting ? SpeedBeforeBoost : Core.GetPropertyDouble("speed");
+                    SpeedPersistence.Write(Core.ConfPath, speed);
+                }
+                catch (Exception ex)
+                {
+                    Terminal.WriteError(ex.ToString());
+                }
             }
 
-            SettingsManager.Save(Settings);
+            try
+            {
+                lock (RecentFilesLock)
+                    SettingsManager.Save(Settings);
+            }
+            catch (Exception ex)
+            {
+                Terminal.WriteError(ex.ToString());
+            }
 
-            foreach (string file in TempFiles)
+            List<string> filesToDelete;
+            lock (TempFilesLock)
+            {
+                filesToDelete = new List<string>(TempFiles);
+                TempFiles.Clear();
+            }
+
+            foreach (string file in filesToDelete)
                 FileHelp.Delete(file);
+
+            PowerShell.DisposeAll();
         }
 
         static Dictionary<string, string> _Conf;
@@ -253,8 +349,21 @@ namespace mpvnet
 
                     if (File.Exists(ConfPath))
                         foreach (string i in File.ReadAllLines(ConfPath))
-                            if (i.Contains("=") && !i.StartsWith("#"))
-                                _Conf[i.Substring(0, i.IndexOf("=")).Trim()] = i.Substring(i.IndexOf("=") + 1).Trim();
+                        {
+                            string trimmed = i.TrimStart();
+                            if (!trimmed.Contains("=") || trimmed.StartsWith("#"))
+                                continue;
+
+                            int eq = trimmed.IndexOf('=');
+                            string key = trimmed.Substring(0, eq).Trim();
+                            string val = trimmed.Substring(eq + 1).Trim();
+
+                            if (val.Contains("#") && !val.StartsWith("#") &&
+                                !val.StartsWith("'") && !val.StartsWith("\""))
+                                val = val.Substring(0, val.IndexOf("#")).Trim();
+
+                            _Conf[key] = val;
+                        }
                 }
                 return _Conf;
             }
@@ -315,11 +424,12 @@ namespace mpvnet
 
         public static (string Title, string Path) GetTitleAndPath(string input)
         {
-            if (input.Contains("|"))
-            {
-                var a = input.Split('|');
-                return (a[1], a[0]);
-            }
+            if (string.IsNullOrEmpty(input))
+                return ("", "");
+
+            int idx = input.IndexOf('|');
+            if (idx >= 0)
+                return (input.Substring(idx + 1), input.Substring(0, idx));
 
             return (input, input);
         }

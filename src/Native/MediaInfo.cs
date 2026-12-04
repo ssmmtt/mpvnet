@@ -12,7 +12,11 @@ public class MediaInfo : IDisposable
             throw new Exception("Failed to call MediaInfo_New");
 
         if (MediaInfo_Open(Handle, file) == 0)
+        {
+            MediaInfo_Delete(Handle);
+            Handle = IntPtr.Zero;
             throw new Exception("Error MediaInfo_Open");
+        }
     }
 
     public string GetInfo(MediaInfoStreamKind kind, string parameter)
@@ -64,9 +68,11 @@ public class MediaInfo : IDisposable
             {
                 MediaInfo_Close(Handle);
                 MediaInfo_Delete(Handle);
+                Handle = IntPtr.Zero;
             }
 
             Disposed = true;
+            GC.SuppressFinalize(this);
         }
     }
 

@@ -102,7 +102,9 @@ namespace mpvnet
 
                 string type = GetPropertyString($"track-list/{i}/type");
                 string filename = GetPropertyString($"filename/no-ext");
-                string title = GetPropertyString($"track-list/{i}/title").Replace(filename, "");
+                string title = GetPropertyString($"track-list/{i}/title");
+                if (!string.IsNullOrEmpty(filename))
+                    title = title.Replace(filename, "");
 
                 title = Regex.Replace(title, @"^[\._\-]", "");
 
@@ -313,7 +315,7 @@ namespace mpvnet
                         track.Text = track.Text.Replace("MPEG Audio, Layer 2", "MP2");
 
                     if (track.Text.Contains("MPEG Audio, Layer 3"))
-                        track.Text = track.Text.Replace("MPEG Audio, Layer 2", "MP3");
+                        track.Text = track.Text.Replace("MPEG Audio, Layer 3", "MP3");
 
                     track.Text = "A: " + track.Text.Trim(' ', ',');
                     track.Type = "a";
