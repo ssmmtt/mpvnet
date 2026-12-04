@@ -193,7 +193,7 @@ namespace mpvnet
                         bool rightOk = i + k.Length >= h.Length || !char.IsLetterOrDigit(h[i + k.Length]);
                         if (leftOk && rightOk)
                             return true;
-                        i += k.Length;
+                        i++;
                     }
                 }
                 else if (h.IndexOf(k, StringComparison.Ordinal) >= 0)
@@ -215,6 +215,32 @@ namespace mpvnet
             return s.Length > 0;
         }
 
+        static readonly CultureInfo[] NeutralCultures =
+            CultureInfo.GetCultures(CultureTypes.NeutralCultures);
+
+        static readonly Dictionary<string, string> ZhLanguageNames =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "en", "英语" }, { "ja", "日语" }, { "ko", "韩语" },
+                { "fr", "法语" }, { "de", "德语" }, { "es", "西班牙语" },
+                { "ru", "俄语" }, { "it", "意大利语" }, { "pt", "葡萄牙语" },
+                { "nl", "荷兰语" }, { "pl", "波兰语" }, { "sv", "瑞典语" },
+                { "no", "挪威语" }, { "nb", "书面挪威语" }, { "nn", "新挪威语" },
+                { "da", "丹麦语" }, { "fi", "芬兰语" }, { "cs", "捷克语" },
+                { "sk", "斯洛伐克语" }, { "hu", "匈牙利语" }, { "ro", "罗马尼亚语" },
+                { "bg", "保加利亚语" }, { "uk", "乌克兰语" }, { "el", "希腊语" },
+                { "tr", "土耳其语" }, { "ar", "阿拉伯语" }, { "he", "希伯来语" },
+                { "th", "泰语" }, { "vi", "越南语" }, { "id", "印度尼西亚语" },
+                { "ms", "马来语" }, { "hi", "印地语" }, { "bn", "孟加拉语" },
+                { "fa", "波斯语" }, { "hr", "克罗地亚语" }, { "sr", "塞尔维亚语" },
+                { "sl", "斯洛文尼亚语" }, { "et", "爱沙尼亚语" }, { "lv", "拉脱维亚语" },
+                { "lt", "立陶宛语" }, { "ca", "加泰罗尼亚语" }, { "eu", "巴斯克语" },
+                { "is", "冰岛语" }, { "sq", "阿尔巴尼亚语" }, { "hy", "亚美尼亚语" },
+                { "ka", "格鲁吉亚语" }, { "my", "缅甸语" }, { "bo", "藏语" },
+                { "cy", "威尔士语" }, { "mk", "马其顿语" }, { "mi", "毛利语" },
+                { "tl", "他加禄语" }, { "fil", "菲律宾语" }, { "ur", "乌尔都语" }
+            };
+
         public static string LocalizeLanguageLabel(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw))
@@ -224,7 +250,7 @@ namespace mpvnet
             string lower = s.ToLowerInvariant();
 
             if ((lower.Contains("traditional") && lower.Contains("chinese")) ||
-                lower == "cht" || lower == "zh-hant" || lower == "zh-tw" || lower == "zh-hk" || lower == "zh_tw" || lower == "zh_hk")
+                lower == "cht" || lower == "tc" || lower == "zh-hant" || lower == "zh-tw" || lower == "zh-hk" || lower == "zh_tw" || lower == "zh_hk")
                 return I18n._("Chinese (Traditional)");
             if ((lower.Contains("simplified") && lower.Contains("chinese")) ||
                 lower == "chs" || lower == "sc" || lower == "zh-hans" || lower == "zh-cn" || lower == "zh_cn")
@@ -240,20 +266,11 @@ namespace mpvnet
             if (I18n.Language == "en")
                 return match.EnglishName;
 
-            CultureInfo old = CultureInfo.CurrentUICulture;
-            try
-            {
-                CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("zh-CN");
-                return match.DisplayName;
-            }
-            catch
-            {
-                return match.EnglishName;
-            }
-            finally
-            {
-                CultureInfo.CurrentUICulture = old;
-            }
+            if (I18n.Language == "zh" &&
+                ZhLanguageNames.TryGetValue(match.TwoLetterISOLanguageName, out string zhName))
+                return zhName;
+
+            return match.DisplayName;
         }
 
         static bool IsChineseCulture(CultureInfo ci)
@@ -267,29 +284,32 @@ namespace mpvnet
             if (string.IsNullOrEmpty(id))
                 return null;
 
-            try
-            {
-                if (id.Length <= 3 || id.Contains("-") || id.Contains("_"))
-                {
-                    string name = id.Replace('_', '-');
-                    try { return CultureInfo.GetCultureInfo(name); }
-                    catch { }
-                }
-            }
-            catch { }
+            string lower = id.ToLowerInvariant();
+            string mapped = MapBibliographic(lower);
 
-            string mapped = MapBibliographic(id.ToLowerInvariant());
-            foreach (CultureInfo ci in CultureInfo.GetCultures(CultureTypes.NeutralCultures))
+            foreach (CultureInfo ci in NeutralCultures)
             {
-                if (ci.ThreeLetterISOLanguageName == id ||
-                    ci.ThreeLetterISOLanguageName == mapped ||
+                if (ci.ThreeLetterISOLanguageName.Equals(id, StringComparison.OrdinalIgnoreCase) ||
+                    ci.ThreeLetterISOLanguageName.Equals(mapped, StringComparison.OrdinalIgnoreCase) ||
                     ci.TwoLetterISOLanguageName.Equals(id, StringComparison.OrdinalIgnoreCase) ||
                     ci.EnglishName.Equals(id, StringComparison.OrdinalIgnoreCase) ||
                     ci.NativeName.Equals(id, StringComparison.OrdinalIgnoreCase))
                     return ci;
             }
 
-            foreach (CultureInfo ci in CultureInfo.GetCultures(CultureTypes.NeutralCultures))
+            if (id.Contains("-") || id.Contains("_"))
+            {
+                string name = id.Replace('_', '-');
+                try
+                {
+                    CultureInfo ci = CultureInfo.GetCultureInfo(name);
+                    if ((ci.CultureTypes & CultureTypes.UserCustomCulture) == 0)
+                        return ci;
+                }
+                catch { }
+            }
+
+            foreach (CultureInfo ci in NeutralCultures)
             {
                 if (ci.EnglishName.StartsWith(id + " (", StringComparison.OrdinalIgnoreCase) ||
                     id.StartsWith(ci.EnglishName + " (", StringComparison.OrdinalIgnoreCase))
@@ -299,24 +319,33 @@ namespace mpvnet
             return null;
         }
 
-        static string MapBibliographic(string id2)
+        /// <summary>Map ISO 639-2/B (bibliographic) codes to ISO 639-2/T (.NET CultureInfo).</summary>
+        public static string MapBibliographic(string code)
         {
-            switch (id2)
+            switch (code)
             {
+                case "alb": return "sqi";
+                case "arm": return "hye";
+                case "baq": return "eus";
                 case "bng": return "ben";
-                case "ces": return "cze";
-                case "deu": return "ger";
-                case "ell": return "gre";
-                case "eus": return "baq";
-                case "fra": return "fre";
-                case "hye": return "arm";
-                case "isl": return "ice";
-                case "kat": return "geo";
-                case "mya": return "bur";
-                case "nld": return "dut";
-                case "sqi": return "alb";
-                case "zho": return "chi";
-                default: return id2;
+                case "bur": return "mya";
+                case "chi": return "zho";
+                case "cze": return "ces";
+                case "dut": return "nld";
+                case "fre": return "fra";
+                case "geo": return "kat";
+                case "ger": return "deu";
+                case "gre": return "ell";
+                case "ice": return "isl";
+                case "mac": return "mkd";
+                case "mao": return "mri";
+                case "may": return "msa";
+                case "per": return "fas";
+                case "rum": return "ron";
+                case "slo": return "slk";
+                case "tib": return "bod";
+                case "wel": return "cym";
+                default: return code;
             }
         }
     }

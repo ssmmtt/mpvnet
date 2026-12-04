@@ -1,4 +1,7 @@
 
+using System;
+using System.IO;
+
 using static mpvnet.Global;
 
 namespace mpvnet
@@ -17,21 +20,38 @@ namespace mpvnet
                 timer.Stop();
                 timer.Dispose();
 
+                MainForm form = MainForm.Instance;
+                if (form == null || form.IsClosing || form.IsDisposed || Core.Handle == IntPtr.Zero)
+                    return;
+
                 if (!string.IsNullOrEmpty(Core.GetPropertyString("path")))
                     return;
                 if (Core.GetPropertyInt("playlist-count") > 0)
                     return;
-                if (App.Settings.RecentFiles.Count == 0)
+
+                string target = FindFirstValidRecent();
+                if (string.IsNullOrEmpty(target))
                     return;
 
-                string last = App.GetTitleAndPath(App.Settings.RecentFiles[0]).Path;
-                if (string.IsNullOrEmpty(last))
-                    return;
-
-                Core.CommandV("loadfile", last, "replace");
-                Core.CommandV("show-text", "继续上次播放");
+                Core.CommandV("loadfile", target, "replace");
+                Core.CommandV("show-text", I18n._("Resuming last playback"));
             };
             timer.Start();
+        }
+
+        static string FindFirstValidRecent()
+        {
+            foreach (string entry in App.GetRecentFilesSnapshot())
+            {
+                string path = App.GetTitleAndPath(entry).Path;
+                if (string.IsNullOrEmpty(path))
+                    continue;
+
+                if (CorePlayer.IsRemotePath(path) || File.Exists(path))
+                    return path;
+            }
+
+            return null;
         }
     }
 }
