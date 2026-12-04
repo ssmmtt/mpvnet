@@ -348,7 +348,7 @@ help = Specify the OSD font size. See sub-font-size for details. Default: 55
 name = osd-duration
 file = mpv
 filter = Screen
-help = Set the duration of the OSD messages in ms. Default: 1000
+help = Set the duration of the OSD messages in ms. Default: 2000
 
 name = osd-scale-by-window
 file = mpv
@@ -376,7 +376,7 @@ help = <int> Initial window height in percent for audio files. Default: 70
 name = autofit-smaller
 file = mpv
 filter = Screen
-help = <int> Minimum window height in percent. Default: 10
+help = <int> Minimum window height in percent. Default: 30
 
 name = autofit-larger
 file = mpv

@@ -48,8 +48,8 @@ msgstr "<int> 初始窗口高度百分比。默认值：60"
 msgid "<int> Maximum window height in percent. Default: 80"
 msgstr "<int> 最大窗口高度百分比。默认值：80"
 
-msgid "<int> Minimum window height in percent. Default: 10"
-msgstr "<int> 最小窗口高度百分比。默认值：10"
+msgid "<int> Minimum window height in percent. Default: 30"
+msgstr "<int> 最小窗口高度百分比。默认值：30"
 
 msgid "<N|inf|force|no> Loops playback N times. A value of 1 plays it one time (default), 2 two times, etc. inf means forever. no is the same as 1 and disables looping. If several files are specified on command line, the entire playlist is looped. The force mode is like inf, but does not skip playlist entries which have been marked as failing. This means the player might waste CPU time trying to loop a file that doesn't exist. But it might be useful for playing webradios under very bad network conditions."
 msgstr "<N|inf|force|no> 循环播放 N 次。值为 1 表示播放一次（默认），2 表示播放两次，依此类推。inf 表示永远循环。no 等同于 1，即禁用循环。如果在命令行中指定了多个文件，则循环整个播放列表。force 模式类似于 inf，但不会跳过被标记为失败的播放列表条目。这意味着播放器可能会浪费 CPU 时间去尝试循环一个不存在的文件。但在非常糟糕的网络条件下播放网络电台时，这可能很有用。"
@@ -759,8 +759,8 @@ msgstr "以分号分隔的路径列表，这些路径将被历史记录功能排
 msgid "Set dither target depth to N. Note that the depth of the connected video display device cannot be detected. Often, LCD panels will do dithering on their own, which conflicts with this option and leads to ugly output."
 msgstr "将抖动目标位深设为 N。注意，无法检测所连接的视频显示设备的位深。LCD 面板通常会自行进行抖动，这与此选项冲突，会导致难看的输出。"
 
-msgid "Set the duration of the OSD messages in ms. Default: 1000"
-msgstr "设置 OSD 消息的持续时间，单位为毫秒。默认值：1000"
+msgid "Set the duration of the OSD messages in ms. Default: 2000"
+msgstr "设置 OSD 消息的持续时间，单位为毫秒。默认值：2000"
 
 msgid "Set the image file type used for saving screenshots."
 msgstr "设置用于保存截图的图像文件类型。"
@@ -1143,8 +1143,8 @@ msgstr "用于创建文件关联并被自动加载文件夹功能使用的视频
 msgid "Video output driver that uses the Direct3D interface."
 msgstr "使用 Direct3D 接口的视频输出驱动。"
 
-msgid "Video output drivers to be used.\n\nFor more information visit:"
-msgstr "要使用的视频输出驱动。\n\n更多信息请访问："
+msgid "Video output drivers to be used. Prefer gpu-next; fall back to gpu if it fails to init.\n\nFor more information visit:"
+msgstr "要使用的视频输出驱动。优先使用 gpu-next；初始化失败时回退到 gpu。\n\n更多信息请访问："
 
 msgid "View"
 msgstr "视图"
@@ -1334,7 +1334,7 @@ msgid "Chinese"
 msgstr "中文"
 
 msgid "Chinese (Traditional)"
-msgstr "中文(繁体)"
+msgstr "繁体中文"
 
 msgid "Forced"
 msgstr "强制"
@@ -1416,4 +1416,44 @@ msgstr "基于 libplacebo 的渲染器。画质通常更好；稳定时推荐使
 
 msgid "General purpose, customizable, GPU-accelerated video output driver. Use as fallback or for max compatibility."
 msgstr "通用、可定制的 GPU 加速视频输出驱动。适合作为回退或追求最大兼容性时使用。"
+
+msgid "Resuming last playback"
+msgstr "继续上次播放"
+
+msgid "No audio tracks"
+msgstr "无音轨"
+
+msgid "Input Editor"
+msgstr "自定义快捷键"
+
+msgid "Type ? to get help."
+msgstr "输入 ? 获取帮助。"
+
+msgid "Menu"
+msgstr "菜单"
+
+msgid "Command"
+msgstr "命令"
+
+msgid "Changes will be available on next startup."
+msgstr "更改将在下次启动时生效。"
+
+msgid "Learn Input"
+msgstr "录入快捷键"
+
+msgid "Confirm"
+msgstr "确认"
+
+msgid "Clear"
+msgstr "清除"
+
+msgid "Search"
+msgstr "搜索"
+
+msgid "Changed theme or language settings require mpv.net to be restarted."
+msgstr "更改主题或语言设置后需要重启 mpv.net 才能生效。"
+
+msgid "Exit Fullscreen"
+msgstr "退出全屏"
+
 
