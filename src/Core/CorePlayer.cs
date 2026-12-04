@@ -167,7 +167,7 @@ namespace mpvnet
             if (App.ShowLogo)
             {
                 CommandV("change-list", "script-opts", "append", "osc-idlescreen=no");
-                CommandV("script-message-to", "osc", "osc-idlescreen", "no");
+                CommandV("script-message-to", "osc", "osc-idlescreen", "no", "no_osd");
             }
 
             MainEventLoopExited.Reset();
@@ -342,6 +342,7 @@ namespace mpvnet
                     else
                     {
                         EnsureEscExitsFullscreen(inputConfPath);
+                        EnsureRemoteBrowserMenuItem(inputConfPath);
                     }
                 }
 
@@ -379,6 +380,41 @@ namespace mpvnet
 
                 if (changed)
                     File.WriteAllText(inputConfPath, string.Join(BR, updated) + BR);
+            }
+            catch { }
+        }
+
+        public static void EnsureRemoteBrowserMenuItem(string inputConfPath)
+        {
+            if (string.IsNullOrEmpty(inputConfPath) || !File.Exists(inputConfPath))
+                return;
+
+            try
+            {
+                string content = File.ReadAllText(inputConfPath);
+                if (content.IndexOf("show-remote-browser", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return;
+
+                string[] lines = File.ReadAllLines(inputConfPath);
+                var updated = new List<string>(lines.Length + 1);
+                bool inserted = false;
+                const string remoteLine = "Ctrl+o      script-message-to mpvnet show-remote-browser #menu: Open > Remote Media Browser...";
+
+                foreach (string line in lines)
+                {
+                    updated.Add(line);
+                    if (!inserted && line.IndexOf("script-message-to mpvnet open-files", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        line.IndexOf("append", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        updated.Add(remoteLine);
+                        inserted = true;
+                    }
+                }
+
+                if (!inserted)
+                    updated.Insert(0, remoteLine);
+
+                File.WriteAllText(inputConfPath, string.Join(BR, updated) + BR);
             }
             catch { }
         }
@@ -1062,31 +1098,39 @@ namespace mpvnet
             }
         }
 
+        readonly object ProfileNamesLock = new object();
         private string[] _ProfileNames;
 
         public string[] ProfileNames
         {
             get
             {
-                if (_ProfileNames == null)
+                string[] cached = _ProfileNames;
+                if (cached != null)
+                    return cached;
+
+                lock (ProfileNamesLock)
                 {
-                    string[] ignore = { "builtin-pseudo-gui", "encoding", "libmpv", "pseudo-gui", "default" };
-                    string profileList = Core.GetPropertyString("profile-list");
-                    var json = string.IsNullOrWhiteSpace(profileList)
-                        ? null
-                        : profileList.FromJson<List<Dictionary<string, object>>>();
+                    if (_ProfileNames == null)
+                    {
+                        string[] ignore = { "builtin-pseudo-gui", "encoding", "libmpv", "pseudo-gui", "default" };
+                        string profileList = Core.GetPropertyString("profile-list");
+                        var json = string.IsNullOrWhiteSpace(profileList)
+                            ? null
+                            : profileList.FromJson<List<Dictionary<string, object>>>();
 
-                    if (json == null)
-                        return new string[0];
+                        if (json == null)
+                            return new string[0];
 
-                    _ProfileNames = json
-                        .Where(i => i != null && i.ContainsKey("name") && i["name"] != null)
-                        .Select(i => i["name"].ToString())
-                        .Where(i => !ignore.Contains(i))
-                        .ToArray();
+                        _ProfileNames = json
+                            .Where(i => i != null && i.ContainsKey("name") && i["name"] != null)
+                            .Select(i => i["name"].ToString())
+                            .Where(i => !ignore.Contains(i))
+                            .ToArray();
+                    }
+
+                    return _ProfileNames;
                 }
-
-                return _ProfileNames;
             }
         }
     }

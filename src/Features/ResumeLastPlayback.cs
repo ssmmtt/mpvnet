@@ -24,17 +24,24 @@ namespace mpvnet
                 if (form == null || form.IsClosing || form.IsDisposed || Core.Handle == IntPtr.Zero)
                     return;
 
-                if (!string.IsNullOrEmpty(Core.GetPropertyString("path")))
-                    return;
-                if (Core.GetPropertyInt("playlist-count") > 0)
-                    return;
+                App.RunTask(() =>
+                {
+                    MainForm currentForm = MainForm.Instance;
+                    if (currentForm == null || currentForm.IsClosing || currentForm.IsDisposed || Core.Handle == IntPtr.Zero)
+                        return;
 
-                string target = FindFirstValidRecent();
-                if (string.IsNullOrEmpty(target))
-                    return;
+                    if (!string.IsNullOrEmpty(Core.GetPropertyString("path")))
+                        return;
+                    if (Core.GetPropertyInt("playlist-count") > 0)
+                        return;
 
-                Core.CommandV("loadfile", target, "replace");
-                Core.CommandV("show-text", I18n._("Resuming last playback"));
+                    string target = FindFirstValidRecent();
+                    if (string.IsNullOrEmpty(target))
+                        return;
+
+                    Core.CommandV("loadfile", target, "replace");
+                    Core.CommandV("show-text", I18n._("Resuming last playback"));
+                });
             };
             timer.Start();
         }

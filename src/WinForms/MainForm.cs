@@ -28,6 +28,15 @@ namespace mpvnet
         public Dictionary<string, WpfControls.MenuItem> MenuItemDuplicate = new Dictionary<string, WpfControls.MenuItem>();
 
         new WpfControls.ContextMenu ContextMenu { get; set; }
+        WpfControls.MenuItem _trackMenuItem;
+        WpfControls.MenuItem _chaptersMenuItem;
+        WpfControls.MenuItem _recentMenuItem;
+        WpfControls.MenuItem _titlesMenuItem;
+        WpfControls.MenuItem _profilesMenuItem;
+        bool _profilesMenuBuilt;
+        bool _suppressVoodooForMenu;
+        string _lastRecentSignature;
+        int _menuShowPending;
         static readonly Stopwatch Clock = Stopwatch.StartNew();
         Point LastCursorPosition;
         Taskbar Taskbar;
@@ -38,7 +47,9 @@ namespace mpvnet
 
         bool WasMaximized;
         bool _closing;
+        bool _initFailed;
         public bool IsClosing => _closing;
+        public bool InitFailed => _initFailed;
         bool _suspendWindowSave;
         // Last user-intended top-left. Programmatic SetSize may clamp on-screen for
         // display only — must not overwrite this or open/close drifts the anchor.
@@ -119,6 +130,7 @@ namespace mpvnet
             }
             catch (Exception ex)
             {
+                _initFailed = true;
                 Msg.ShowException(ex);
             }
         }
@@ -184,16 +196,120 @@ namespace mpvnet
             Core.ProcessCommandLine(false);
         }
 
+        sealed class MenuSnapshot
+        {
+            public List<MediaTrack> Tracks;
+            public string[] SubPrefs;
+            public List<Chapter> Chapters;
+            public List<string> RecentFiles;
+            public List<(int Index, TimeSpan Length)> Titles;
+            public string[] Profiles;
+        }
+
+        MenuSnapshot CaptureMenuSnapshot()
+        {
+            var snap = new MenuSnapshot
+            {
+                RecentFiles = App.GetRecentFilesSnapshot(),
+                Profiles = Core.ProfileNames
+            };
+
+            if (Core.PlaylistPos != -1)
+            {
+                if (Monitor.TryEnter(Core.MediaTracksLock, 50))
+                {
+                    try
+                    {
+                        Core.UpdateExternalTracksUnlocked();
+                        snap.Tracks = new List<MediaTrack>(Core.MediaTracks);
+                    }
+                    finally
+                    {
+                        Monitor.Exit(Core.MediaTracksLock);
+                    }
+                }
+
+                snap.SubPrefs = SubtitleTrackUi.ParsePreferenceList(
+                    Core.Conf.TryGetValue("slang", out string slangRaw) ? slangRaw : null);
+                snap.Chapters = Core.GetChapters();
+            }
+            else
+            {
+                snap.Tracks = new List<MediaTrack>();
+                snap.Chapters = new List<Chapter>();
+            }
+
+            lock (Core.BluRayTitles)
+            {
+                var items = new List<(int Index, TimeSpan Length)>(Core.BluRayTitles.Count);
+                for (int i = 0; i < Core.BluRayTitles.Count; i++)
+                    items.Add((i, Core.BluRayTitles[i]));
+
+                snap.Titles = items.OrderByDescending(item => item.Length)
+                                   .Take(20)
+                                   .OrderBy(item => item.Index)
+                                   .ToList();
+            }
+
+            return snap;
+        }
+
+        public void CloseContextMenu()
+        {
+            App.InvokeOnMainThread(() =>
+            {
+                MenuHelp.CloseImmediately(ContextMenu);
+            });
+        }
+
         void Core_ShowMenu()
         {
-            BeginInvoke(new Action(() => {
-                if (IsMouseInOSC())
-                    return;
+            if (_closing || IsDisposed)
+                return;
 
-                CursorHelp.Show();
-                UpdateMenu();
-                ContextMenu.IsOpen = true;
-            }));
+            if (Interlocked.Exchange(ref _menuShowPending, 1) != 0)
+                return;
+
+            // Gather libmpv properties on a background thread so the WinForms UI thread never stalls.
+            App.RunTask(() =>
+            {
+                try
+                {
+                    MenuSnapshot snap = CaptureMenuSnapshot();
+                    App.InvokeOnMainThread(() =>
+                    {
+                        try
+                        {
+                            if (_closing || IsDisposed || ContextMenu == null || IsMouseInOSC())
+                                return;
+
+                            // Ensure MainForm is foreground before opening WPF ContextMenu;
+                            // suppress Voodoo() (WM_LBUTTONUP) during activation so it doesn't dismiss the menu.
+                            if (ActiveForm != this)
+                            {
+                                _suppressVoodooForMenu = true;
+                                try { Activate(); }
+                                finally { _suppressVoodooForMenu = false; }
+                            }
+
+                            CursorHelp.Show();
+                            ApplyMenuSnapshot(snap);
+                            ContextMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+                            if (ContextMenu.IsOpen)
+                                ContextMenu.IsOpen = false;
+                            ContextMenu.IsOpen = true;
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _menuShowPending, 0);
+                        }
+                    });
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _menuShowPending, 0);
+                }
+            });
         }
 
         void Core_ScaleWindow(float scale) {
@@ -347,160 +463,140 @@ namespace mpvnet
             return pos.Y > ClientSize.Height * 0.78 || pos.Y < top;
         }
 
-        void UpdateMenu()
+        void ApplyMenuSnapshot(MenuSnapshot snap)
         {
-            // Don't block menu open if track refresh is still running (e.g. slow MediaInfo).
-            if (Monitor.TryEnter(Core.MediaTracksLock, 200))
+            if (snap == null)
+                return;
+
+            if (snap.Tracks != null && _trackMenuItem != null)
             {
-                try
+                var audTracks = snap.Tracks.Where(track => track.Type == "a").ToList();
+                var subTracks = SubtitleTrackUi.OrderSubtitleTracksForUi(
+                    snap.Tracks.Where(track => track.Type == "s"), snap.SubPrefs);
+                var vidTracks = snap.Tracks.Where(track => track.Type == "v").ToList();
+                var ediTracks = snap.Tracks.Where(track => track.Type == "e").ToList();
+
+                _trackMenuItem.Items.Clear();
+
+                foreach (MediaTrack track in vidTracks)
                 {
-                    Core.UpdateExternalTracksUnlocked();
-
-                    var audTracks = Core.MediaTracks.Where(track => track.Type == "a").ToList();
-                    string[] subPrefs = SubtitleTrackUi.ParsePreferenceList(
-                        Core.Conf.TryGetValue("slang", out string slangRaw) ? slangRaw : null);
-                    var subTracks = SubtitleTrackUi.OrderSubtitleTracksForUi(
-                        Core.MediaTracks.Where(track => track.Type == "s"), subPrefs);
-                    var vidTracks = Core.MediaTracks.Where(track => track.Type == "v").ToList();
-                    var ediTracks = Core.MediaTracks.Where(track => track.Type == "e").ToList();
-
-                    var trackMenuItem = FindMenuItem("Track");
-
-                    if (trackMenuItem != null)
-                    {
-                        trackMenuItem.Items.Clear();
-
-                        foreach (MediaTrack track in vidTracks)
-                        {
-                            var mi = new WpfControls.MenuItem() { Header = track.Text.Replace("_", "__") };
-                            mi.Click += (sender, args) => Core.CommandV("set", "vid", track.ID.ToString());
-                            mi.IsChecked = Core.VID == track.ID.ToString();
-                            trackMenuItem.Items.Add(mi);
-                        }
-
-                        if (vidTracks.Count > 0)
-                            trackMenuItem.Items.Add(new WpfControls.Separator());
-
-                        foreach (MediaTrack track in audTracks)
-                        {
-                            var mi = new WpfControls.MenuItem() { Header = track.Text.Replace("_", "__") };
-                            mi.Click += (sender, args) => Core.CommandV("set", "aid", track.ID.ToString());
-                            mi.IsChecked = Core.AID == track.ID.ToString();
-                            trackMenuItem.Items.Add(mi);
-                        }
-
-                        if (subTracks.Count > 0)
-                            trackMenuItem.Items.Add(new WpfControls.Separator());
-
-                        foreach (MediaTrack track in subTracks)
-                        {
-                            var mi = new WpfControls.MenuItem() { Header = track.Text.Replace("_", "__") };
-                            mi.Click += (sender, args) => Core.CommandV("set", "sid", track.ID.ToString());
-                            mi.IsChecked = Core.SID == track.ID.ToString();
-                            trackMenuItem.Items.Add(mi);
-                        }
-
-                        if (subTracks.Count > 0)
-                        {
-                            var mi = new WpfControls.MenuItem() { Header = I18n._("No subtitles") };
-                            mi.Click += (sender, args) => Core.CommandV("set", "sid", "no");
-                            mi.IsChecked = Core.SID == "no";
-                            trackMenuItem.Items.Add(mi);
-                        }
-
-                        if (ediTracks.Count > 0)
-                            trackMenuItem.Items.Add(new WpfControls.Separator());
-
-                        foreach (MediaTrack track in ediTracks)
-                        {
-                            var mi = new WpfControls.MenuItem() { Header = track.Text.Replace("_", "__") };
-                            mi.Click += (sender, args) => Core.CommandV("set", "edition", track.ID.ToString());
-                            mi.IsChecked = Core.Edition == track.ID;
-                            trackMenuItem.Items.Add(mi);
-                        }
-                    }
-
+                    int trackId = track.ID;
+                    var mi = new WpfControls.MenuItem() { Header = track.Text.Replace("_", "__") };
+                    mi.Click += (sender, args) => Core.CommandV("set", "vid", trackId.ToString());
+                    mi.IsChecked = Core.VID == trackId.ToString();
+                    _trackMenuItem.Items.Add(mi);
                 }
-                finally
+
+                if (vidTracks.Count > 0)
+                    _trackMenuItem.Items.Add(new WpfControls.Separator());
+
+                foreach (MediaTrack track in audTracks)
                 {
-                    Monitor.Exit(Core.MediaTracksLock);
+                    int trackId = track.ID;
+                    var mi = new WpfControls.MenuItem() { Header = track.Text.Replace("_", "__") };
+                    mi.Click += (sender, args) => Core.CommandV("set", "aid", trackId.ToString());
+                    mi.IsChecked = Core.AID == trackId.ToString();
+                    _trackMenuItem.Items.Add(mi);
+                }
+
+                if (subTracks.Count > 0)
+                    _trackMenuItem.Items.Add(new WpfControls.Separator());
+
+                foreach (MediaTrack track in subTracks)
+                {
+                    int trackId = track.ID;
+                    var mi = new WpfControls.MenuItem() { Header = track.Text.Replace("_", "__") };
+                    mi.Click += (sender, args) => Core.CommandV("set", "sid", trackId.ToString());
+                    mi.IsChecked = Core.SID == trackId.ToString();
+                    _trackMenuItem.Items.Add(mi);
+                }
+
+                if (subTracks.Count > 0)
+                {
+                    var mi = new WpfControls.MenuItem() { Header = I18n._("No subtitles") };
+                    mi.Click += (sender, args) => Core.CommandV("set", "sid", "no");
+                    mi.IsChecked = Core.SID == "no";
+                    _trackMenuItem.Items.Add(mi);
+                }
+
+                if (ediTracks.Count > 0)
+                    _trackMenuItem.Items.Add(new WpfControls.Separator());
+
+                foreach (MediaTrack track in ediTracks)
+                {
+                    int trackId = track.ID;
+                    var mi = new WpfControls.MenuItem() { Header = track.Text.Replace("_", "__") };
+                    mi.Click += (sender, args) => Core.CommandV("set", "edition", trackId.ToString());
+                    mi.IsChecked = Core.Edition == trackId;
+                    _trackMenuItem.Items.Add(mi);
                 }
             }
 
-            var chaptersMenuItem = FindMenuItem("Chapters");
-
-            if (chaptersMenuItem != null)
+            if (_chaptersMenuItem != null && snap.Chapters != null)
             {
-                chaptersMenuItem.Items.Clear();
+                _chaptersMenuItem.Items.Clear();
 
-                foreach (Chapter chapter in Core.GetChapters())
+                foreach (Chapter chapter in snap.Chapters)
                 {
+                    double chapterTime = chapter.Time;
                     var chapterMenuItem = new WpfControls.MenuItem() { Header = (chapter.Title ?? "").Replace("_", "__") };
                     chapterMenuItem.InputGestureText = chapter.TimeDisplay;
-                    chapterMenuItem.Click += (sender, args) => Core.CommandV("seek", chapter.Time.ToString(CultureInfo.InvariantCulture), "absolute");
-                    chaptersMenuItem.Items.Add(chapterMenuItem);
+                    chapterMenuItem.Click += (sender, args) => Core.CommandV("seek", chapterTime.ToString(CultureInfo.InvariantCulture), "absolute");
+                    _chaptersMenuItem.Items.Add(chapterMenuItem);
                 }
             }
 
-            var recentMenuItem = FindMenuItem("Recent");
-
-            if (recentMenuItem != null)
+            if (_recentMenuItem != null && snap.RecentFiles != null)
             {
-                recentMenuItem.Items.Clear();
-
-                foreach (string path in App.GetRecentFilesSnapshot())
+                string recentSig = string.Join("\n", snap.RecentFiles);
+                if (!string.Equals(recentSig, _lastRecentSignature, StringComparison.Ordinal))
                 {
-                    var file = App.GetTitleAndPath(path);
-                    var mi = new WpfControls.MenuItem() { Header = file.Title.ShortPath(100).Replace("_", "__") };
-                    mi.Click += (sender, args) =>
-                        Core.LoadFiles(new[] { file.Path }, true, ModifierKeys.HasFlag(Keys.Control));
-                    recentMenuItem.Items.Add(mi);
-                }
+                    _lastRecentSignature = recentSig;
+                    _recentMenuItem.Items.Clear();
 
-                recentMenuItem.Items.Add(new WpfControls.Separator());
-                var clearMenuItem = new WpfControls.MenuItem() { Header = I18n._("Clear List") };
-                clearMenuItem.Click += (sender, args) => App.ClearRecentFiles();
-                recentMenuItem.Items.Add(clearMenuItem);
-            }
-
-            var titlesMenuItem = FindMenuItem("Titles");
-
-            if (titlesMenuItem != null)
-            {
-                titlesMenuItem.Items.Clear();
-
-                lock (Core.BluRayTitles)
-                {
-                    List<(int Index, TimeSpan Length)> items = new List<(int, TimeSpan)>(); 
-
-                    for (int i = 0; i < Core.BluRayTitles.Count; i++)
-                        items.Add((i, Core.BluRayTitles[i]));
-
-                    var titleItems = items.OrderByDescending(item => item.Length)
-                                          .Take(20)
-                                          .OrderBy(item => item.Index);
-
-                    foreach (var item in titleItems)
+                    foreach (string path in snap.RecentFiles)
                     {
-                        if (item.Length != TimeSpan.Zero)
-                        {
-                            var mi = new WpfControls.MenuItem() { Header = $"Title {item.Index + 1}" };
-                            mi.InputGestureText = item.Length.ToString();
-                            int titleIndex = item.Index;
-                            mi.Click += (sender, args) => Core.SetBluRayTitle(titleIndex);
-                            titlesMenuItem.Items.Add(mi);
-                        }
+                        var file = App.GetTitleAndPath(path);
+                        string filePath = file.Path;
+                        var mi = new WpfControls.MenuItem() { Header = file.Title.ShortPath(100).Replace("_", "__") };
+                        mi.Click += (sender, args) =>
+                            Core.LoadFiles(new[] { filePath }, true, ModifierKeys.HasFlag(Keys.Control));
+                        _recentMenuItem.Items.Add(mi);
+                    }
+
+                    _recentMenuItem.Items.Add(new WpfControls.Separator());
+                    var clearMenuItem = new WpfControls.MenuItem() { Header = I18n._("Clear List") };
+                    clearMenuItem.Click += (sender, args) =>
+                    {
+                        App.ClearRecentFiles();
+                        _lastRecentSignature = null;
+                    };
+                    _recentMenuItem.Items.Add(clearMenuItem);
+                }
+            }
+
+            if (_titlesMenuItem != null && snap.Titles != null)
+            {
+                _titlesMenuItem.Items.Clear();
+
+                foreach (var item in snap.Titles)
+                {
+                    if (item.Length != TimeSpan.Zero)
+                    {
+                        var mi = new WpfControls.MenuItem() { Header = $"Title {item.Index + 1}" };
+                        mi.InputGestureText = item.Length.ToString();
+                        int titleIndex = item.Index;
+                        mi.Click += (sender, args) => Core.SetBluRayTitle(titleIndex);
+                        _titlesMenuItem.Items.Add(mi);
                     }
                 }
             }
 
-            var profilesMenuItem = FindMenuItem("Profile");
-
-            if (profilesMenuItem != null)
+            if (_profilesMenuItem != null && !_profilesMenuBuilt && snap.Profiles != null && snap.Profiles.Length > 0)
             {
-                profilesMenuItem.Items.Clear();
+                _profilesMenuItem.Items.Clear();
 
-                foreach (string profile in Core.ProfileNames)
+                foreach (string profile in snap.Profiles)
                 {
                     if (!profile.StartsWith("extension."))
                     {
@@ -510,9 +606,11 @@ namespace mpvnet
                             Core.CommandV("show-text", profileName);
                             Core.CommandV("apply-profile", profileName);
                         };
-                        profilesMenuItem.Items.Add(mi);
+                        _profilesMenuItem.Items.Add(mi);
                     }
                 }
+
+                _profilesMenuBuilt = true;
             }
         }
 
@@ -871,6 +969,8 @@ namespace mpvnet
                         MenuItemDuplicate[tempItem.Path] = menuItem;
                         menuItem.Click += (sender, args) => {
                             try {
+                                MenuHelp.CloseImmediately(ContextMenu);
+
                                 System.Windows.Application.Current.Dispatcher.BeginInvoke(
                                     DispatcherPriority.Background, new Action(() => {
                                         if (!string.IsNullOrEmpty(tempItem.Command))
@@ -886,6 +986,14 @@ namespace mpvnet
                     }
                 }
             }
+
+            _trackMenuItem = FindMenuItem("Track");
+            _chaptersMenuItem = FindMenuItem("Chapters");
+            _recentMenuItem = FindMenuItem("Recent");
+            _titlesMenuItem = FindMenuItem("Titles");
+            _profilesMenuItem = FindMenuItem("Profile");
+            _profilesMenuBuilt = false;
+            _lastRecentSignature = null;
         }
 
         void Core_FileLoaded()
@@ -917,7 +1025,8 @@ namespace mpvnet
                     path = path + "|" + title;
             }
 
-            if (!string.IsNullOrEmpty(path) && path != @"bd://" && path != @"dvd://")
+            if (!string.IsNullOrEmpty(path) && path != @"bd://" && path != @"dvd://" &&
+                !mpvnet.Remote.LocalStreamProxy.IsSharedProxyUrl(path))
                 App.AddRecentFile(path);
 
         }
@@ -1419,7 +1528,8 @@ namespace mpvnet
         protected override void OnActivated(EventArgs e)
         {
             base.OnActivated(e);
-            Voodoo();
+            if (!_suppressVoodooForMenu && (ContextMenu == null || !ContextMenu.IsOpen))
+                Voodoo();
         }
 
         protected override void OnShown(EventArgs e)
@@ -1427,7 +1537,19 @@ namespace mpvnet
             base.OnShown(e);
 
             if (Core.GPUAPI == "vulkan")
-                Init();
+            {
+                try
+                {
+                    Init();
+                }
+                catch (Exception ex)
+                {
+                    _initFailed = true;
+                    Msg.ShowException(ex);
+                    Close();
+                    return;
+                }
+            }
 
             if (WindowState == FormWindowState.Maximized)
                 Core.SetPropertyBool("window-maximized", true);
@@ -1439,8 +1561,18 @@ namespace mpvnet
             MessageBoxEx.ButtonBackground  = Theme.Current.GetBrush("highlight");
             ContextMenu = new WpfControls.ContextMenu();
             ContextMenu.UseLayoutRounding = true;
+            MenuHelp.DisableCloseAnimation(ContextMenu);
             BuildMenu();
             System.Windows.Application.Current.ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
+            // Pre-warm libmpv profile list and WPF ContextMenu template off the critical path
+            // so the very first right-click opens instantaneously without stalling the UI thread.
+            App.RunTask(() => { var _ = Core.ProfileNames; });
+            System.Windows.Application.Current.Dispatcher.BeginInvoke(
+                DispatcherPriority.ApplicationIdle, new Action(() => {
+                    if (_closing || IsDisposed || ContextMenu == null)
+                        return;
+                    ContextMenu.ApplyTemplate();
+                }));
             Cursor.Position = new Point(Cursor.Position.X + 1, Cursor.Position.Y);
             Core.LoadScripts();
             GlobalHotkey.RegisterGlobalHotkeys(Handle);
@@ -1495,6 +1627,7 @@ namespace mpvnet
             ProgressTimer.Stop();
             HoldSpeed.Reset();
             GlobalHotkey.UnregisterGlobalHotkeys();
+            RemoteBrowserWindow.CloseIfOpen();
             PersistWindowSettings();
 
             // Hide before mpv tears down the VO — otherwise a blank/white small
@@ -1502,11 +1635,14 @@ namespace mpvnet
             try { Opacity = 0; }
             catch { }
 
-            if (Core.IsQuitNeeded)
-                Core.CommandV("quit");
+            if (Core.Handle != IntPtr.Zero && Core.NamedHandle != IntPtr.Zero)
+            {
+                if (Core.IsQuitNeeded)
+                    Core.CommandV("quit");
 
-            if (!Core.ShutdownAutoResetEvent.WaitOne(10000))
-                Msg.ShowError("Shutdown thread failed to complete within 10 seconds.");
+                if (!Core.ShutdownAutoResetEvent.WaitOne(10000))
+                    Msg.ShowError("Shutdown thread failed to complete within 10 seconds.");
+            }
 
             Core.Destroy();
         }

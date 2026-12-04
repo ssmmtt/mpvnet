@@ -46,7 +46,11 @@ namespace mpvnet
                             return;
                     }
 
-                    Application.Run(new MainForm());
+                    using (MainForm form = new MainForm())
+                    {
+                        if (!form.InitFailed)
+                            Application.Run(form);
+                    }
                 }
             }
             catch (Exception ex)
