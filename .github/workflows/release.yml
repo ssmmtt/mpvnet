@@ -58,14 +58,12 @@ jobs:
 
       - uses: microsoft/setup-msbuild@v2
 
-      - uses: nuget/setup-nuget@v2
-
       - name: Restore NuGet packages
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          nuget restore src/packages.config -PackagesDirectory packages
-          if ($LASTEXITCODE -ne 0) { throw "nuget restore 失败" }
+          msbuild src/mpv.net.csproj /t:Restore /p:Configuration=Release /p:Platform=x64 /v:minimal /nologo
+          if ($LASTEXITCODE -ne 0) { throw "msbuild restore 失败" }
 
       - name: Build Release x64
         shell: pwsh
@@ -167,6 +165,9 @@ jobs:
           $releaseDir = 'src/bin/x64/Release'
           Copy-Item (Join-Path $releaseDir 'mpvnet.exe') $inner
           Copy-Item (Join-Path $releaseDir 'mpvnet.exe.config') $inner
+          Get-ChildItem -Path $releaseDir -Filter '*.dll' | ForEach-Object {
+            Copy-Item $_.FullName $inner
+          }
           Copy-Item (Join-Path $releaseDir 'Locale') (Join-Path $inner 'Locale') -Recurse
           Copy-Item 'deps/libmpv-2.dll' $inner
           Copy-Item 'deps/MediaInfo.dll' $inner
