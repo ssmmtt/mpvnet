@@ -20,6 +20,21 @@ namespace mpvnet
 {
     public partial class CorePlayer
     {
+        readonly object ChaptersLock = new object();
+        List<Chapter> _cachedChapters;
+        string _cachedChaptersPath;
+        int _lastExternalTrackCount = -1;
+        int _lastExternalEditionCount = -1;
+
+        public void InvalidateChaptersCache()
+        {
+            lock (ChaptersLock)
+            {
+                _cachedChapters = null;
+                _cachedChaptersPath = null;
+            }
+        }
+
         public void UpdateTracks()
         {
             string path = GetPropertyString("path");
@@ -44,10 +59,24 @@ namespace mpvnet
                 tracks = GetTracks();
 
             lock (MediaTracksLock)
+            {
                 MediaTracks = tracks;
+                _lastExternalTrackCount = -1;
+                _lastExternalEditionCount = -1;
+            }
         }
 
         public List<Chapter> GetChapters() {
+            string currentPath = GetPropertyString("path");
+            if (string.IsNullOrEmpty(currentPath))
+                return new List<Chapter>();
+
+            lock (ChaptersLock)
+            {
+                if (_cachedChapters != null && string.Equals(_cachedChaptersPath, currentPath, StringComparison.Ordinal))
+                    return new List<Chapter>(_cachedChapters);
+            }
+
             List<Chapter> chapters = new List<Chapter>();
             int count = GetPropertyInt("chapter-list/count");
 
@@ -64,7 +93,13 @@ namespace mpvnet
                 chapters.Add(new Chapter() { Title = title, Time = time });
             }
 
-            return chapters;
+            lock (ChaptersLock)
+            {
+                _cachedChapters = chapters;
+                _cachedChaptersPath = currentPath;
+            }
+
+            return new List<Chapter>(chapters);
         }
 
         public void UpdateExternalTracks()
@@ -78,6 +113,12 @@ namespace mpvnet
         {
             int trackListTrackCount = GetPropertyInt("track-list/count");
             int editionCount = GetPropertyInt("edition-list/count");
+            if (trackListTrackCount == _lastExternalTrackCount && editionCount == _lastExternalEditionCount)
+                return;
+
+            _lastExternalTrackCount = trackListTrackCount;
+            _lastExternalEditionCount = editionCount;
+
             int count = MediaTracks.Where(i => i.Type != "g").Count();
 
             if (count != (trackListTrackCount + editionCount))

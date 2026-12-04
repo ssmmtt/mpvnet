@@ -35,6 +35,7 @@ namespace mpvnet
         WpfControls.MenuItem _profilesMenuItem;
         bool _profilesMenuBuilt;
         bool _suppressVoodooForMenu;
+        bool _contextMenuWarmedUp;
         string _lastRecentSignature;
         int _menuShowPending;
         static readonly Stopwatch Clock = Stopwatch.StartNew();
@@ -270,8 +271,7 @@ namespace mpvnet
             if (Interlocked.Exchange(ref _menuShowPending, 1) != 0)
                 return;
 
-            // Gather libmpv properties on a background thread so the WinForms UI thread never stalls.
-            App.RunTask(() =>
+            Action work = () =>
             {
                 try
                 {
@@ -282,6 +282,8 @@ namespace mpvnet
                         {
                             if (_closing || IsDisposed || ContextMenu == null || IsMouseInOSC())
                                 return;
+
+                            _contextMenuWarmedUp = true;
 
                             // Ensure MainForm is foreground before opening WPF ContextMenu;
                             // suppress Voodoo() (WM_LBUTTONUP) during activation so it doesn't dismiss the menu.
@@ -294,6 +296,10 @@ namespace mpvnet
 
                             CursorHelp.Show();
                             ApplyMenuSnapshot(snap);
+                            ContextMenu.Opacity = 1;
+                            ContextMenu.IsHitTestVisible = true;
+                            ContextMenu.HorizontalOffset = 0;
+                            ContextMenu.VerticalOffset = 0;
                             ContextMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
                             if (ContextMenu.IsOpen)
                                 ContextMenu.IsOpen = false;
@@ -309,7 +315,105 @@ namespace mpvnet
                 {
                     Interlocked.Exchange(ref _menuShowPending, 0);
                 }
+            };
+
+            // Avoid redundant ThreadPool hop when already invoked from mpv's background command task.
+            if (InvokeRequired)
+                work();
+            else
+                App.RunTask(work);
+        }
+
+        void ScheduleContextMenuWarmup()
+        {
+            // Fetch libmpv profile list immediately in the background, then warm up WPF's
+            // wpfgfx/DirectWrite/Popup pipeline after video playback has already started.
+            App.RunTask(() =>
+            {
+                string[] profiles = Core.ProfileNames;
+                List<string> recent = App.GetRecentFilesSnapshot();
+
+                App.InvokeOnMainThread(() =>
+                {
+                    if (_closing || IsDisposed || ContextMenu == null)
+                        return;
+
+                    ApplyMenuSnapshot(new MenuSnapshot
+                    {
+                        Profiles = profiles,
+                        RecentFiles = recent
+                    });
+                });
             });
+
+            int attempts = 0;
+            var warmupTimer = new System.Windows.Forms.Timer { Interval = 350 };
+            warmupTimer.Tick += (sender, e) =>
+            {
+                if (_closing || IsDisposed || ContextMenu == null || _contextMenuWarmedUp)
+                {
+                    warmupTimer.Stop();
+                    warmupTimer.Dispose();
+                    return;
+                }
+
+                // Do not interfere if the user is pressing a mouse button or opening the menu right now.
+                if (ContextMenu.IsOpen || Volatile.Read(ref _menuShowPending) != 0 || Control.MouseButtons != MouseButtons.None)
+                {
+                    if (++attempts >= 10)
+                    {
+                        warmupTimer.Stop();
+                        warmupTimer.Dispose();
+                    }
+                    return;
+                }
+
+                warmupTimer.Stop();
+                warmupTimer.Dispose();
+                WarmUpContextMenuOnUiThread();
+            };
+            warmupTimer.Start();
+        }
+
+        void WarmUpContextMenuOnUiThread()
+        {
+            if (_closing || IsDisposed || ContextMenu == null || _contextMenuWarmedUp || ContextMenu.IsOpen)
+                return;
+
+            _contextMenuWarmedUp = true;
+
+            double prevOpacity = ContextMenu.Opacity;
+            bool prevHitTest = ContextMenu.IsHitTestVisible;
+            var prevPlacement = ContextMenu.Placement;
+            double prevH = ContextMenu.HorizontalOffset;
+            double prevV = ContextMenu.VerticalOffset;
+
+            _suppressVoodooForMenu = true;
+            try
+            {
+                // Synchronously open & close with Opacity=0 so WPF initializes wpfgfx, DirectWrite,
+                // PopupRoot, ScrollViewerUpDown, and all top-level MenuItem templates without any
+                // visible flash, focus steal, or lingering mouse capture.
+                ContextMenu.Opacity = 0;
+                ContextMenu.IsHitTestVisible = false;
+                ContextMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.AbsolutePoint;
+                ContextMenu.HorizontalOffset = -32000;
+                ContextMenu.VerticalOffset = -32000;
+                ContextMenu.IsOpen = true;
+                MenuHelp.CloseImmediately(ContextMenu);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                ContextMenu.Opacity = prevOpacity;
+                ContextMenu.IsHitTestVisible = prevHitTest;
+                ContextMenu.Placement = prevPlacement;
+                ContextMenu.HorizontalOffset = prevH;
+                ContextMenu.VerticalOffset = prevV;
+                _suppressVoodooForMenu = false;
+            }
         }
 
         void Core_ScaleWindow(float scale) {
@@ -1564,15 +1668,7 @@ namespace mpvnet
             MenuHelp.DisableCloseAnimation(ContextMenu);
             BuildMenu();
             System.Windows.Application.Current.ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
-            // Pre-warm libmpv profile list and WPF ContextMenu template off the critical path
-            // so the very first right-click opens instantaneously without stalling the UI thread.
-            App.RunTask(() => { var _ = Core.ProfileNames; });
-            System.Windows.Application.Current.Dispatcher.BeginInvoke(
-                DispatcherPriority.ApplicationIdle, new Action(() => {
-                    if (_closing || IsDisposed || ContextMenu == null)
-                        return;
-                    ContextMenu.ApplyTemplate();
-                }));
+            ScheduleContextMenuWarmup();
             Cursor.Position = new Point(Cursor.Position.X + 1, Cursor.Position.Y);
             Core.LoadScripts();
             GlobalHotkey.RegisterGlobalHotkeys(Handle);

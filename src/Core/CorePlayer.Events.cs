@@ -122,6 +122,7 @@ namespace mpvnet
                             {
                                 var data = (mpv_event_end_file)Marshal.PtrToStructure(evt.data, typeof(mpv_event_end_file));
                                 var reason = (mpv_end_file_reason)data.reason;
+                                InvalidateChaptersCache();
                                 InvokeAsync(EndFileAsync, reason);
                                 EndFile?.Invoke(reason);
                                 FileEnded = true;
@@ -152,7 +153,12 @@ namespace mpvnet
                                 }
 
                                 PreferSubtitleBySlang();
-                                App.RunTask(new Action(() => UpdateTracks()));
+                                InvalidateChaptersCache();
+                                App.RunTask(new Action(() =>
+                                {
+                                    UpdateTracks();
+                                    GetChapters();
+                                }));
 
                                 InvokeEvent(FileLoaded, FileLoadedAsync);
                             }
