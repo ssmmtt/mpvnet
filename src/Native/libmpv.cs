@@ -80,6 +80,38 @@ public class libmpv
     [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
     public static extern mpv_error mpv_request_event(IntPtr mpvHandle, mpv_event_id id, int enable);
 
+    public const ulong MPV_RENDER_UPDATE_FRAME = 1;
+    public const string MPV_RENDER_API_TYPE_SW = "sw";
+
+    public enum mpv_render_param_type
+    {
+        MPV_RENDER_PARAM_INVALID = 0,
+        MPV_RENDER_PARAM_API_TYPE = 1,
+        MPV_RENDER_PARAM_SW_SIZE = 17,
+        MPV_RENDER_PARAM_SW_FORMAT = 18,
+        MPV_RENDER_PARAM_SW_STRIDE = 19,
+        MPV_RENDER_PARAM_SW_POINTER = 20
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct mpv_render_param
+    {
+        public mpv_render_param_type type;
+        public IntPtr data;
+    }
+
+    [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern mpv_error mpv_render_context_create(out IntPtr res, IntPtr mpvHandle, [In] mpv_render_param[] paramsArr);
+
+    [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern ulong mpv_render_context_update(IntPtr ctx);
+
+    [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern mpv_error mpv_render_context_render(IntPtr ctx, [In] mpv_render_param[] paramsArr);
+
+    [DllImport("libmpv-2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern void mpv_render_context_free(IntPtr ctx);
+
     public enum mpv_error
     {
         MPV_ERROR_SUCCESS = 0,

@@ -2,11 +2,13 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 
@@ -15,9 +17,16 @@ using static mpvnet.Global;
 
 namespace mpvnet
 {
-    public partial class RemoteBrowserWindow : Window
+    public partial class RemoteBrowserWindow : Window, INotifyPropertyChanged
     {
         static RemoteBrowserWindow _instance;
+        static volatile bool _isOpen;
+        static volatile bool _hasActiveTransfer;
+
+        public static bool IsOpen => _isOpen;
+        public static bool HasActiveTransfer => _hasActiveTransfer;
+
+        public event PropertyChangedEventHandler PropertyChanged;
 
         readonly ObservableCollection<RemoteSource> _sources = new ObservableCollection<RemoteSource>();
         readonly ObservableCollection<RemoteFileItem> _visibleItems = new ObservableCollection<RemoteFileItem>();
@@ -27,14 +36,42 @@ namespace mpvnet
 
         RemoteSource _activeSource;
         string _currentPath = "/";
-        string _sortColumn = "Name";
+        RemoteBrowserViewMode _viewMode = RemoteBrowserViewMode.Details;
+        RemoteBrowserViewMode _lastIconSize = RemoteBrowserViewMode.LargeIcons;
+        RemoteBrowserSortColumn _sortColumn = RemoteBrowserSortColumn.Name;
         bool _sortAscending = true;
+        bool _foldersFirst = true;
+        bool _syncingSelection;
+        bool _rightClickOnItem;
+        bool _pendingForceThumbnailRefresh;
+
+        double _iconItemWidth = 176;
+        double _iconItemHeight = 166;
+        double _iconPreviewWidth = 156;
+        double _iconPreviewHeight = 108;
+
+        RemoteThumbnailService _thumbnailService;
+        VirtualizingWrapPanel _iconWrapPanel;
+        ContextMenu _fileContextMenu;
+        ContextMenu _blankAreaContextMenu;
+
         CancellationTokenSource _loadCts;
         long _loadGeneration;
         CancellationTokenSource _transferCts;
         bool _suppressOptionSave = true;
 
         public Theme Theme => Theme.Current;
+
+        public double IconItemWidth => _iconItemWidth;
+        public double IconItemHeight => _iconItemHeight;
+        public double IconCardInnerWidth => Math.Max(80, _iconItemWidth - 22);
+        public double IconPreviewWidth => _iconPreviewWidth;
+        public double IconPreviewHeight => _iconPreviewHeight;
+
+        void NotifyPropertyChanged(string name)
+        {
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        }
 
         public static void ShowOrActivate()
         {
@@ -82,11 +119,22 @@ namespace mpvnet
         {
             InitializeComponent();
             DataContext = this;
+            _isOpen = true;
+
+            _fileContextMenu = FileContextMenu;
+            _blankAreaContextMenu = BlankAreaContextMenu;
+            FilesIconListBox.ContextMenu = FileContextMenu;
+            _thumbnailService = new RemoteThumbnailService(Dispatcher);
 
             SourcesListBox.ItemsSource = _sources;
             FilesListView.ItemsSource = _visibleItems;
+            FilesIconListBox.ItemsSource = _visibleItems;
+
             MenuHelp.DisableCloseAnimation(SourceContextMenu);
-            MenuHelp.DisableCloseAnimation(FileContextMenu);
+            MenuHelp.DisableCloseAnimation(_fileContextMenu);
+            MenuHelp.DisableCloseAnimation(_blankAreaContextMenu);
+            MenuHelp.DisableCloseAnimation(SortMenu);
+            MenuHelp.DisableCloseAnimation(ViewMenu);
 
             ApplyLocalization();
             RestorePreferences();
@@ -134,10 +182,38 @@ namespace mpvnet
             AutoLoadSubtitlesCheck.Content = I18n._("Auto-load subtitles");
             CancelLoadButton.Content = I18n._("Cancel");
 
-            HdrName.Content = I18n._("Name");
-            HdrType.Content = I18n._("Type");
-            HdrSize.Content = I18n._("Size");
-            HdrModified.Content = I18n._("Modified");
+            SortButton.ToolTip = I18n._("Sort options");
+            ViewToggleButton.ToolTip = I18n._("Switch between List and Icon view");
+            ViewDropdownButton.ToolTip = I18n._("View options");
+
+            ViewMenuDetails.Header = I18n._("Details");
+            ViewMenuMedium.Header = I18n._("Medium Icons");
+            ViewMenuLarge.Header = I18n._("Large Icons");
+            ViewMenuExtraLarge.Header = I18n._("Extra Large Icons");
+
+            SortMenuName.Header = I18n._("Name");
+            SortMenuModified.Header = I18n._("Modified");
+            SortMenuSize.Header = I18n._("Size");
+            SortMenuType.Header = I18n._("Type");
+            SortMenuAsc.Header = I18n._("Ascending");
+            SortMenuDesc.Header = I18n._("Descending");
+            SortMenuFoldersFirst.Header = I18n._("Folders first");
+
+            CtxViewSubmenu.Header = I18n._("View mode");
+            CtxViewDetails.Header = I18n._("Details");
+            CtxViewMedium.Header = I18n._("Medium Icons");
+            CtxViewLarge.Header = I18n._("Large Icons");
+            CtxViewExtraLarge.Header = I18n._("Extra Large Icons");
+
+            CtxSortSubmenu.Header = I18n._("Sort by");
+            CtxSortName.Header = I18n._("Name");
+            CtxSortModified.Header = I18n._("Modified");
+            CtxSortSize.Header = I18n._("Size");
+            CtxSortType.Header = I18n._("Type");
+            CtxSortAsc.Header = I18n._("Ascending");
+            CtxSortDesc.Header = I18n._("Descending");
+            CtxFoldersFirst.Header = I18n._("Folders first");
+            CtxBlankRefresh.Header = I18n._("Refresh");
 
             CtxOpenOrPlay.Header = I18n._("Play");
             CtxAppendPlaylist.Header = I18n._("Add to Playlist");
@@ -146,6 +222,9 @@ namespace mpvnet
             CtxCopyPath.Header = I18n._("Copy Path");
             CtxDelete.Header = I18n._("Delete");
             CtxRefreshDir.Header = I18n._("Refresh");
+
+            UpdateSortIndicators();
+            UpdateViewIndicators();
         }
 
         void RestorePreferences()
@@ -156,6 +235,15 @@ namespace mpvnet
                 MediaOnlyCheck.IsChecked = App.Settings.RemoteMediaOnly;
                 AutoLoadFolderCheck.IsChecked = App.Settings.RemoteAutoLoadFolder;
                 AutoLoadSubtitlesCheck.IsChecked = App.Settings.RemoteAutoLoadSubtitles;
+
+                _lastIconSize = RemoteBrowserSortHelper.ParseIconSize(App.Settings.RemoteBrowserLastIconSize);
+                _viewMode = RemoteBrowserSortHelper.ParseViewMode(App.Settings.RemoteBrowserViewMode);
+                if (RemoteBrowserSortHelper.IsIconView(_viewMode))
+                    _lastIconSize = _viewMode;
+
+                _sortColumn = RemoteBrowserSortHelper.ParseSortColumn(App.Settings.RemoteBrowserSortColumn);
+                _sortAscending = App.Settings.RemoteBrowserSortAscending;
+                _foldersFirst = App.Settings.RemoteBrowserFoldersFirst;
 
                 var rect = App.Settings.RemoteBrowserBounds;
                 if (rect.Width >= 500 && rect.Height >= 360)
@@ -173,6 +261,9 @@ namespace mpvnet
                         Height = rect.Height;
                     }
                 }
+
+                ApplyViewMode(_viewMode, save: false);
+                UpdateSortIndicators();
             }
             finally
             {
@@ -180,12 +271,17 @@ namespace mpvnet
             }
         }
 
-        void SavePreferences()
+        void SavePreferences(bool persistToDisk = false)
         {
             App.Settings.RemoteMediaOnly = MediaOnlyCheck.IsChecked == true;
             App.Settings.RemoteAutoLoadFolder = AutoLoadFolderCheck.IsChecked == true;
             App.Settings.RemoteAutoLoadSubtitles = AutoLoadSubtitlesCheck.IsChecked == true;
             App.Settings.RemoteLastSourceId = _activeSource?.Id ?? "";
+            App.Settings.RemoteBrowserViewMode = _viewMode.ToString();
+            App.Settings.RemoteBrowserLastIconSize = _lastIconSize.ToString();
+            App.Settings.RemoteBrowserSortColumn = _sortColumn.ToString();
+            App.Settings.RemoteBrowserSortAscending = _sortAscending;
+            App.Settings.RemoteBrowserFoldersFirst = _foldersFirst;
 
             if (WindowState == WindowState.Normal && Width >= 500 && Height >= 360)
             {
@@ -195,6 +291,9 @@ namespace mpvnet
                     (int)Math.Round(Width),
                     (int)Math.Round(Height));
             }
+
+            if (persistToDisk)
+                App.SaveSettingsSafe();
         }
 
         void LoadSourcesFromDisk()
@@ -330,6 +429,7 @@ namespace mpvnet
             if (wasActive)
             {
                 CancelActiveLoad();
+                _thumbnailService?.CancelSession();
                 _activeSource = null;
                 _allCurrentItems.Clear();
                 _visibleItems.Clear();
@@ -342,6 +442,7 @@ namespace mpvnet
                     SourcesListBox.SelectedItem = _sources[0];
                 else
                     ShowEmptyState(I18n._("No remote connections yet. Click '+ Add' on the left to add SMB, WebDAV, FTP, or SFTP."));
+                UpdateSelectionStatus();
             }
         }
 
@@ -441,6 +542,9 @@ namespace mpvnet
                 return;
 
             CancelActiveLoad(userCancelled: false);
+            _thumbnailService?.CancelSession();
+            if (forceRefresh)
+                _pendingForceThumbnailRefresh = true;
 
             RemoteSource targetSource = _activeSource;
             string normPath = RemoteSource.NormalizeUnixPath(path);
@@ -488,6 +592,10 @@ namespace mpvnet
                 RefreshVisibleItems();
                 UpdatePlayingHighlight();
                 UpdateDirectoryCountStatus();
+
+                bool clearNeg = _pendingForceThumbnailRefresh;
+                _pendingForceThumbnailRefresh = false;
+                BeginAndScheduleThumbnails(clearNeg);
             }
             catch (OperationCanceledException)
             {
@@ -526,17 +634,11 @@ namespace mpvnet
             if (!string.IsNullOrEmpty(query))
                 filtered = filtered.Where(i => (i.Name ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
 
-            List<RemoteFileItem> dirs = filtered.Where(i => i.IsDirectory).ToList();
-            List<RemoteFileItem> files = filtered.Where(i => !i.IsDirectory).ToList();
-
-            SortItemList(dirs);
-            SortItemList(files);
+            List<RemoteFileItem> sorted = RemoteBrowserSortHelper.SortItems(filtered, _sortColumn, _sortAscending, _foldersFirst);
 
             _visibleItems.Clear();
-            foreach (RemoteFileItem d in dirs)
-                _visibleItems.Add(d);
-            foreach (RemoteFileItem f in files)
-                _visibleItems.Add(f);
+            foreach (RemoteFileItem item in sorted)
+                _visibleItems.Add(item);
 
             if (_visibleItems.Count == 0)
             {
@@ -550,55 +652,296 @@ namespace mpvnet
             }
 
             UpdateActionButtons();
+            if (RemoteBrowserSortHelper.IsIconView(_viewMode))
+                ScheduleVisibleThumbnails();
         }
 
-        void SortItemList(List<RemoteFileItem> list)
+        string GetSortColumnLabel(RemoteBrowserSortColumn col)
         {
-            var logical = new StringLogicalComparer();
-            IComparer<string> strCmp = logical;
-
-            list.Sort((a, b) =>
+            switch (col)
             {
-                int cmp;
-                switch (_sortColumn)
-                {
-                    case "Type":
-                        cmp = string.Compare(a.TypeText, b.TypeText, StringComparison.OrdinalIgnoreCase);
-                        if (cmp == 0) cmp = strCmp.Compare(a.Name ?? "", b.Name ?? "");
-                        break;
-                    case "Size":
-                        cmp = a.Size.CompareTo(b.Size);
-                        if (cmp == 0) cmp = strCmp.Compare(a.Name ?? "", b.Name ?? "");
-                        break;
-                    case "Modified":
-                        DateTime da = a.ModifiedTime ?? DateTime.MinValue;
-                        DateTime db = b.ModifiedTime ?? DateTime.MinValue;
-                        cmp = da.CompareTo(db);
-                        if (cmp == 0) cmp = strCmp.Compare(a.Name ?? "", b.Name ?? "");
-                        break;
-                    default:
-                        cmp = strCmp.Compare(a.Name ?? "", b.Name ?? "");
-                        break;
-                }
+                case RemoteBrowserSortColumn.Modified: return I18n._("Modified");
+                case RemoteBrowserSortColumn.Size: return I18n._("Size");
+                case RemoteBrowserSortColumn.Type: return I18n._("Type");
+                case RemoteBrowserSortColumn.Name:
+                default: return I18n._("Name");
+            }
+        }
 
-                return _sortAscending ? cmp : -cmp;
-            });
+        void UpdateSortIndicators()
+        {
+            string arrow = _sortAscending ? " ▲" : " ▼";
+            HdrName.Content = I18n._("Name") + (_sortColumn == RemoteBrowserSortColumn.Name ? arrow : "");
+            HdrType.Content = I18n._("Type") + (_sortColumn == RemoteBrowserSortColumn.Type ? arrow : "");
+            HdrSize.Content = I18n._("Size") + (_sortColumn == RemoteBrowserSortColumn.Size ? arrow : "");
+            HdrModified.Content = I18n._("Modified") + (_sortColumn == RemoteBrowserSortColumn.Modified ? arrow : "");
+
+            SortButton.Content = "⇅ " + GetSortColumnLabel(_sortColumn) + arrow + " ▾";
+
+            SortMenuName.IsChecked = _sortColumn == RemoteBrowserSortColumn.Name;
+            SortMenuModified.IsChecked = _sortColumn == RemoteBrowserSortColumn.Modified;
+            SortMenuSize.IsChecked = _sortColumn == RemoteBrowserSortColumn.Size;
+            SortMenuType.IsChecked = _sortColumn == RemoteBrowserSortColumn.Type;
+            SortMenuAsc.IsChecked = _sortAscending;
+            SortMenuDesc.IsChecked = !_sortAscending;
+            SortMenuFoldersFirst.IsChecked = _foldersFirst;
+
+            CtxSortName.IsChecked = _sortColumn == RemoteBrowserSortColumn.Name;
+            CtxSortModified.IsChecked = _sortColumn == RemoteBrowserSortColumn.Modified;
+            CtxSortSize.IsChecked = _sortColumn == RemoteBrowserSortColumn.Size;
+            CtxSortType.IsChecked = _sortColumn == RemoteBrowserSortColumn.Type;
+            CtxSortAsc.IsChecked = _sortAscending;
+            CtxSortDesc.IsChecked = !_sortAscending;
+            CtxFoldersFirst.IsChecked = _foldersFirst;
+        }
+
+        void UpdateViewIndicators()
+        {
+            bool isIcon = RemoteBrowserSortHelper.IsIconView(_viewMode);
+            ViewToggleButton.Content = isIcon ? "☰" : "⊞";
+
+            ViewMenuDetails.IsChecked = _viewMode == RemoteBrowserViewMode.Details;
+            ViewMenuMedium.IsChecked = _viewMode == RemoteBrowserViewMode.MediumIcons;
+            ViewMenuLarge.IsChecked = _viewMode == RemoteBrowserViewMode.LargeIcons;
+            ViewMenuExtraLarge.IsChecked = _viewMode == RemoteBrowserViewMode.ExtraLargeIcons;
+
+            CtxViewDetails.IsChecked = _viewMode == RemoteBrowserViewMode.Details;
+            CtxViewMedium.IsChecked = _viewMode == RemoteBrowserViewMode.MediumIcons;
+            CtxViewLarge.IsChecked = _viewMode == RemoteBrowserViewMode.LargeIcons;
+            CtxViewExtraLarge.IsChecked = _viewMode == RemoteBrowserViewMode.ExtraLargeIcons;
+        }
+
+        void ApplySort(RemoteBrowserSortColumn col, bool ascending, bool foldersFirst, bool save = true)
+        {
+            _sortColumn = col;
+            _sortAscending = ascending;
+            _foldersFirst = foldersFirst;
+
+            UpdateSortIndicators();
+            RefreshVisibleItems();
+
+            if (save && !_suppressOptionSave)
+                SavePreferences(persistToDisk: true);
+        }
+
+        void ApplyViewMode(RemoteBrowserViewMode mode, bool save = true)
+        {
+            bool wasIcon = RemoteBrowserSortHelper.IsIconView(_viewMode);
+            ListBox prevControl = GetActiveListBox();
+            List<RemoteFileItem> prevSelected = prevControl != null
+                ? prevControl.SelectedItems.Cast<RemoteFileItem>().Where(i => i != null).ToList()
+                : new List<RemoteFileItem>();
+            RemoteFileItem prevPrimary = prevControl != null ? prevControl.SelectedItem as RemoteFileItem : null;
+
+            _viewMode = mode;
+            bool isIcon = RemoteBrowserSortHelper.IsIconView(mode);
+            if (isIcon)
+            {
+                _lastIconSize = mode;
+                double itemW, itemH, prevW, prevH;
+                RemoteBrowserSortHelper.GetCardMetrics(mode, out itemW, out itemH, out prevW, out prevH);
+                _iconItemWidth = itemW;
+                _iconItemHeight = itemH;
+                _iconPreviewWidth = prevW;
+                _iconPreviewHeight = prevH;
+                NotifyPropertyChanged(nameof(IconItemWidth));
+                NotifyPropertyChanged(nameof(IconItemHeight));
+                NotifyPropertyChanged(nameof(IconCardInnerWidth));
+                NotifyPropertyChanged(nameof(IconPreviewWidth));
+                NotifyPropertyChanged(nameof(IconPreviewHeight));
+            }
+
+            FilesListView.Visibility = isIcon ? Visibility.Collapsed : Visibility.Visible;
+            FilesIconListBox.Visibility = isIcon ? Visibility.Visible : Visibility.Collapsed;
+
+            UpdateViewIndicators();
+
+            ListBox nextControl = isIcon ? (ListBox)FilesIconListBox : FilesListView;
+            RemoteFileItem scrollTarget = null;
+            if (prevSelected.Count > 0)
+            {
+                _syncingSelection = true;
+                try
+                {
+                    nextControl.SelectedItems.Clear();
+                    foreach (RemoteFileItem it in prevSelected)
+                    {
+                        if (_visibleItems.Contains(it))
+                            nextControl.SelectedItems.Add(it);
+                    }
+                    if (prevPrimary != null && _visibleItems.Contains(prevPrimary))
+                        scrollTarget = prevPrimary;
+                    else if (nextControl.SelectedItems.Count > 0)
+                        scrollTarget = nextControl.SelectedItems[0] as RemoteFileItem;
+                }
+                finally
+                {
+                    _syncingSelection = false;
+                }
+            }
+
+            if (isIcon)
+            {
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+                {
+                    if (scrollTarget != null && _visibleItems.Contains(scrollTarget))
+                        nextControl.ScrollIntoView(scrollTarget);
+
+                    if (RemoteBrowserSortHelper.IsIconView(_viewMode))
+                    {
+                        if (!wasIcon)
+                            BeginAndScheduleThumbnails(clearNegative: false);
+                        else
+                            ScheduleVisibleThumbnails();
+                    }
+                }));
+            }
+            else
+            {
+                _thumbnailService?.CancelSession();
+                if (scrollTarget != null)
+                {
+                    Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+                    {
+                        if (!RemoteBrowserSortHelper.IsIconView(_viewMode) && _visibleItems.Contains(scrollTarget))
+                            nextControl.ScrollIntoView(scrollTarget);
+                    }));
+                }
+            }
+
+            UpdateActionButtons();
+            if (save && !_suppressOptionSave)
+                SavePreferences(persistToDisk: true);
+        }
+
+        void BeginAndScheduleThumbnails(bool clearNegative)
+        {
+            if (_thumbnailService == null || _activeSource == null || !RemoteBrowserSortHelper.IsIconView(_viewMode))
+                return;
+
+            _thumbnailService.BeginSession(_activeSource, _allCurrentItems, clearNegative);
+            ScheduleVisibleThumbnails();
+        }
+
+        void ScheduleVisibleThumbnails()
+        {
+            if (_thumbnailService == null || _activeSource == null || !RemoteBrowserSortHelper.IsIconView(_viewMode) || _visibleItems.Count == 0)
+                return;
+
+            int first = 0;
+            int last = Math.Min(_visibleItems.Count - 1, 24);
+            if (_iconWrapPanel != null)
+            {
+                int pf, pl;
+                _iconWrapPanel.GetCurrentVisibleRange(out pf, out pl);
+                if (pf >= 0 && pl >= pf)
+                {
+                    first = pf;
+                    last = pl;
+                }
+            }
+
+            _thumbnailService.UpdateViewport(first, last, _visibleItems);
+        }
+
+        void IconWrapPanel_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (sender is VirtualizingWrapPanel panel && !ReferenceEquals(_iconWrapPanel, panel))
+            {
+                if (_iconWrapPanel != null)
+                    _iconWrapPanel.VisibleRangeChanged -= IconWrapPanel_VisibleRangeChanged;
+
+                _iconWrapPanel = panel;
+                _iconWrapPanel.VisibleRangeChanged += IconWrapPanel_VisibleRangeChanged;
+                ScheduleVisibleThumbnails();
+            }
+        }
+
+        void IconWrapPanel_VisibleRangeChanged(int firstIndex, int lastIndex)
+        {
+            if (_thumbnailService == null || _activeSource == null || !RemoteBrowserSortHelper.IsIconView(_viewMode))
+                return;
+
+            if (firstIndex >= 0 && lastIndex >= firstIndex)
+                _thumbnailService.UpdateViewport(firstIndex, lastIndex, _visibleItems);
         }
 
         void ColumnHeader_Click(object sender, RoutedEventArgs e)
         {
-            if (!(sender is GridViewColumnHeader hdr) || !(hdr.Tag is string col))
+            if (!(sender is GridViewColumnHeader hdr) || !(hdr.Tag is string colStr))
                 return;
 
-            if (_sortColumn == col)
-                _sortAscending = !_sortAscending;
-            else
-            {
-                _sortColumn = col;
-                _sortAscending = true;
-            }
+            RemoteBrowserSortColumn col = RemoteBrowserSortHelper.ParseSortColumn(colStr);
+            bool nextAsc = _sortColumn == col ? !_sortAscending : true;
+            ApplySort(col, nextAsc, _foldersFirst, save: true);
+        }
 
-            RefreshVisibleItems();
+        void SortButton_Click(object sender, RoutedEventArgs e)
+        {
+            UpdateSortIndicators();
+            SortMenu.PlacementTarget = SortButton;
+            SortMenu.Placement = PlacementMode.Bottom;
+            SortMenu.IsOpen = true;
+        }
+
+        void SortColumnMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            if (!(sender is MenuItem mi) || !(mi.Tag is string colStr))
+                return;
+
+            RemoteBrowserSortColumn col = RemoteBrowserSortHelper.ParseSortColumn(colStr);
+            ApplySort(col, _sortAscending, _foldersFirst, save: true);
+        }
+
+        void SortDirectionMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            if (!(sender is MenuItem mi) || !(mi.Tag is string dir))
+                return;
+
+            bool asc = string.Equals(dir, "Asc", StringComparison.OrdinalIgnoreCase);
+            ApplySort(_sortColumn, asc, _foldersFirst, save: true);
+        }
+
+        void FoldersFirstMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            ApplySort(_sortColumn, _sortAscending, !_foldersFirst, save: true);
+        }
+
+        void ViewToggleButton_Click(object sender, RoutedEventArgs e)
+        {
+            RemoteBrowserViewMode next = RemoteBrowserSortHelper.IsIconView(_viewMode)
+                ? RemoteBrowserViewMode.Details
+                : _lastIconSize;
+            ApplyViewMode(next, save: true);
+        }
+
+        void ViewDropdownButton_Click(object sender, RoutedEventArgs e)
+        {
+            UpdateViewIndicators();
+            ViewMenu.PlacementTarget = ViewDropdownButton;
+            ViewMenu.Placement = PlacementMode.Bottom;
+            ViewMenu.IsOpen = true;
+        }
+
+        void ViewMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            if (!(sender is MenuItem mi) || !(mi.Tag is string modeStr))
+                return;
+
+            RemoteBrowserViewMode mode = RemoteBrowserSortHelper.ParseViewMode(modeStr);
+            ApplyViewMode(mode, save: true);
+        }
+
+        void FileAreaGrid_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            if (Keyboard.Modifiers != ModifierKeys.Control)
+                return;
+
+            RemoteBrowserViewMode next = RemoteBrowserSortHelper.StepViewMode(_viewMode, e.Delta > 0 ? 1 : -1);
+            if (next != _viewMode)
+                ApplyViewMode(next, save: true);
+
+            e.Handled = true;
         }
 
         void RebuildBreadcrumbs()
@@ -678,6 +1021,7 @@ namespace mpvnet
             CancelLoadButton.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
             if (statusMessage != null)
                 SetStatus(statusMessage, isError: false);
+            UpdateSelectionStatus();
         }
 
         void SetStatus(string text, bool isError, bool isSuccess = false)
@@ -824,17 +1168,37 @@ namespace mpvnet
             RefreshVisibleItems();
             if (_activeSource != null)
                 UpdateDirectoryCountStatus();
+
+            SavePreferences(persistToDisk: true);
         }
 
         void OptionCheck_Changed(object sender, RoutedEventArgs e)
         {
             if (!_suppressOptionSave)
-                SavePreferences();
+                SavePreferences(persistToDisk: true);
         }
 
-        void FilesListView_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        ListBox GetActiveListBox()
         {
-            if (FilesListView.SelectedItem is RemoteFileItem item)
+            return RemoteBrowserSortHelper.IsIconView(_viewMode)
+                ? (ListBox)FilesIconListBox
+                : FilesListView;
+        }
+
+        RemoteFileItem GetPrimarySelectedItem()
+        {
+            ListBox lb = GetActiveListBox();
+            return lb != null ? lb.SelectedItem as RemoteFileItem : null;
+        }
+
+        void FilesControl_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            DependencyObject dep = e.OriginalSource as DependencyObject;
+            bool onItem = FindVisualAncestor<ListViewItem>(dep) != null || FindVisualAncestor<ListBoxItem>(dep) != null;
+            if (!onItem)
+                return;
+
+            if (GetPrimarySelectedItem() is RemoteFileItem item)
                 OpenOrPlayItem(item, append: Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
         }
 
@@ -893,9 +1257,107 @@ namespace mpvnet
 
         List<RemoteFileItem> GetSelectedFileItems()
         {
-            return FilesListView.SelectedItems.Cast<RemoteFileItem>()
+            ListBox lb = GetActiveListBox();
+            if (lb == null)
+                return new List<RemoteFileItem>();
+
+            return lb.SelectedItems.Cast<RemoteFileItem>()
                 .Where(i => i != null)
                 .ToList();
+        }
+
+        public static void FormatSelectionInfo(
+            IReadOnlyList<RemoteFileItem> selected,
+            out string nameText,
+            out string metaText,
+            out string fullTooltip)
+        {
+            nameText = "";
+            metaText = "";
+            fullTooltip = "";
+
+            if (selected == null || selected.Count == 0)
+                return;
+
+            if (selected.Count == 1)
+            {
+                RemoteFileItem item = selected[0];
+                if (item == null)
+                    return;
+
+                nameText = item.Name ?? "";
+                var metaParts = new List<string>();
+                if (!string.IsNullOrWhiteSpace(item.TypeText))
+                    metaParts.Add(item.TypeText);
+                if (!string.IsNullOrWhiteSpace(item.SizeText))
+                    metaParts.Add(item.SizeText);
+                if (!string.IsNullOrWhiteSpace(item.ModifiedText))
+                    metaParts.Add(item.ModifiedText);
+
+                if (metaParts.Count > 0)
+                {
+                    string joined = string.Join(" · ", metaParts);
+                    metaText = "· " + joined;
+                    fullTooltip = nameText + "\n" + joined;
+                }
+                else
+                {
+                    fullTooltip = nameText;
+                }
+                return;
+            }
+
+            long totalBytes = 0;
+            int sizedFileCount = 0;
+            for (int i = 0; i < selected.Count; i++)
+            {
+                RemoteFileItem it = selected[i];
+                if (it != null && !it.IsDirectory && it.Size >= 0)
+                {
+                    totalBytes += it.Size;
+                    sizedFileCount++;
+                }
+            }
+
+            nameText = string.Format(I18n._("{0} selected"), selected.Count);
+            if (sizedFileCount > 0)
+            {
+                metaText = "· " + string.Format(I18n._("Total {0}"), RemoteFileItem.FormatSize(totalBytes));
+                fullTooltip = nameText + " " + metaText;
+            }
+            else
+            {
+                fullTooltip = nameText;
+            }
+        }
+
+        void UpdateSelectionStatus()
+        {
+            if (SelectionInfoPanel == null)
+                return;
+
+            if (_activeSource == null || LoadingBar.Visibility == Visibility.Visible)
+            {
+                SelectionInfoPanel.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            string nameText;
+            string metaText;
+            string tooltip;
+            FormatSelectionInfo(GetSelectedFileItems(), out nameText, out metaText, out tooltip);
+
+            if (string.IsNullOrEmpty(nameText))
+            {
+                SelectionInfoPanel.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            SelectionNameText.Text = nameText;
+            SelectionMetaText.Text = metaText;
+            SelectionMetaText.Visibility = string.IsNullOrEmpty(metaText) ? Visibility.Collapsed : Visibility.Visible;
+            SelectionInfoPanel.ToolTip = tooltip;
+            SelectionInfoPanel.Visibility = Visibility.Visible;
         }
 
         void UpdateActionButtons()
@@ -903,20 +1365,25 @@ namespace mpvnet
             bool canOperate = _activeSource != null &&
                               _transferCts == null &&
                               !IsOnSmbShareListRoot() &&
-                              FilesListView.SelectedItems.Count > 0;
+                              GetSelectedFileItems().Count > 0;
 
             DownloadButton.IsEnabled = canOperate;
             DeleteButton.IsEnabled = canOperate;
+            UpdateSelectionStatus();
         }
 
-        void FilesListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        void FilesControl_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            if (_syncingSelection)
+                return;
+
             UpdateActionButtons();
         }
 
         void FilesListView_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
         {
             ListViewItem item = FindVisualAncestor<ListViewItem>(e.OriginalSource as DependencyObject);
+            _rightClickOnItem = item != null;
             if (item != null && !item.IsSelected)
             {
                 FilesListView.SelectedItems.Clear();
@@ -924,20 +1391,32 @@ namespace mpvnet
             }
         }
 
-        void FilesListView_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+        void FilesIconListBox_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
         {
-            RemoteFileItem item = FilesListView.SelectedItem as RemoteFileItem;
+            ListBoxItem item = FindVisualAncestor<ListBoxItem>(e.OriginalSource as DependencyObject);
+            _rightClickOnItem = item != null;
+            if (item != null && !item.IsSelected)
+            {
+                FilesIconListBox.SelectedItems.Clear();
+                item.IsSelected = true;
+            }
+        }
+
+        void FilesControl_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+        {
+            bool isKeyboard = e.CursorLeft < 0 && e.CursorTop < 0;
+            RemoteFileItem item = (_rightClickOnItem || isKeyboard) ? GetPrimarySelectedItem() : null;
             if (item == null)
             {
-                CtxOpenOrPlay.Visibility = Visibility.Collapsed;
-                CtxAppendPlaylist.Visibility = Visibility.Collapsed;
-                CtxLoadSubtitle.Visibility = Visibility.Collapsed;
-                CtxFileSeparator.Visibility = Visibility.Collapsed;
-                CtxDownload.Visibility = Visibility.Collapsed;
-                CtxCopyPath.Visibility = Visibility.Collapsed;
-                CtxDeleteSeparator.Visibility = Visibility.Collapsed;
-                CtxDelete.Visibility = Visibility.Collapsed;
-                CtxRefreshSeparator.Visibility = Visibility.Collapsed;
+                e.Handled = true;
+                UpdateViewIndicators();
+                UpdateSortIndicators();
+                if (_blankAreaContextMenu != null)
+                {
+                    _blankAreaContextMenu.PlacementTarget = sender as UIElement;
+                    _blankAreaContextMenu.Placement = PlacementMode.MousePoint;
+                    _blankAreaContextMenu.IsOpen = true;
+                }
                 return;
             }
 
@@ -978,7 +1457,7 @@ namespace mpvnet
         {
             if (sender is MenuItem)
             {
-                MenuHelp.CloseImmediately(FileContextMenu);
+                MenuHelp.CloseImmediately(_fileContextMenu);
                 await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
             }
 
@@ -1031,6 +1510,7 @@ namespace mpvnet
             }
 
             _transferCts = new CancellationTokenSource();
+            _hasActiveTransfer = true;
             CancellationToken ct = _transferCts.Token;
             UpdateActionButtons();
 
@@ -1094,6 +1574,7 @@ namespace mpvnet
             {
                 try { _transferCts?.Dispose(); } catch { }
                 _transferCts = null;
+                _hasActiveTransfer = false;
                 LoadingBar.IsIndeterminate = true;
                 LoadingBar.Visibility = Visibility.Collapsed;
                 CancelLoadButton.Visibility = Visibility.Collapsed;
@@ -1105,7 +1586,7 @@ namespace mpvnet
         {
             if (sender is MenuItem)
             {
-                MenuHelp.CloseImmediately(FileContextMenu);
+                MenuHelp.CloseImmediately(_fileContextMenu);
                 await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
             }
 
@@ -1153,6 +1634,7 @@ namespace mpvnet
             string targetDirPath = _currentPath;
 
             _transferCts = new CancellationTokenSource();
+            _hasActiveTransfer = true;
             CancellationToken ct = _transferCts.Token;
             UpdateActionButtons();
 
@@ -1195,6 +1677,7 @@ namespace mpvnet
             {
                 try { _transferCts?.Dispose(); } catch { }
                 _transferCts = null;
+                _hasActiveTransfer = false;
                 LoadingBar.Visibility = Visibility.Collapsed;
                 CancelLoadButton.Visibility = Visibility.Collapsed;
                 UpdateActionButtons();
@@ -1217,7 +1700,7 @@ namespace mpvnet
 
         void CtxOpenOrPlay_Click(object sender, RoutedEventArgs e)
         {
-            if (FilesListView.SelectedItem is RemoteFileItem item)
+            if (GetPrimarySelectedItem() is RemoteFileItem item)
                 OpenOrPlayItem(item, append: false);
         }
 
@@ -1226,7 +1709,7 @@ namespace mpvnet
             if (_activeSource == null)
                 return;
 
-            var selectedFiles = FilesListView.SelectedItems.Cast<RemoteFileItem>()
+            var selectedFiles = GetSelectedFileItems()
                 .Where(i => i != null && !i.IsDirectory && !i.IsSubtitle)
                 .ToList();
 
@@ -1236,7 +1719,7 @@ namespace mpvnet
 
         void CtxLoadSubtitle_Click(object sender, RoutedEventArgs e)
         {
-            if (_activeSource == null || !(FilesListView.SelectedItem is RemoteFileItem item) || item.IsDirectory)
+            if (_activeSource == null || !(GetPrimarySelectedItem() is RemoteFileItem item) || item.IsDirectory)
                 return;
 
             RemotePlaybackService.LoadSubtitleItem(_activeSource, item);
@@ -1245,7 +1728,7 @@ namespace mpvnet
 
         void CtxCopyPath_Click(object sender, RoutedEventArgs e)
         {
-            if (_activeSource == null || !(FilesListView.SelectedItem is RemoteFileItem item))
+            if (_activeSource == null || !(GetPrimarySelectedItem() is RemoteFileItem item))
                 return;
 
             string text = item.FullPath;
@@ -1287,12 +1770,12 @@ namespace mpvnet
                 UpButton_Click(sender, e);
                 e.Handled = true;
             }
-            else if (e.Key == Key.Enter && !SearchBox.IsFocused && !PathInputBox.IsFocused && FilesListView.SelectedItem is RemoteFileItem item)
+            else if (e.Key == Key.Enter && !SearchBox.IsFocused && !PathInputBox.IsFocused && GetPrimarySelectedItem() is RemoteFileItem item)
             {
                 OpenOrPlayItem(item, append: Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
                 e.Handled = true;
             }
-            else if (e.Key == Key.Delete && !SearchBox.IsFocused && !PathInputBox.IsFocused && FilesListView.SelectedItems.Count > 0)
+            else if (e.Key == Key.Delete && !SearchBox.IsFocused && !PathInputBox.IsFocused && GetSelectedFileItems().Count > 0)
             {
                 var _ = DeleteSelectedItemsAsync();
                 e.Handled = true;
@@ -1375,10 +1858,19 @@ namespace mpvnet
 
         protected override void OnClosed(EventArgs e)
         {
+            _isOpen = false;
+            _hasActiveTransfer = false;
             Core.FileLoaded -= Core_FileLoaded;
+            if (_iconWrapPanel != null)
+            {
+                _iconWrapPanel.VisibleRangeChanged -= IconWrapPanel_VisibleRangeChanged;
+                _iconWrapPanel = null;
+            }
             CancelActiveLoad();
             CancelActiveTransfer();
-            SavePreferences();
+            try { _thumbnailService?.Dispose(); } catch { }
+            _thumbnailService = null;
+            SavePreferences(persistToDisk: true);
             if (ReferenceEquals(_instance, this))
                 _instance = null;
             base.OnClosed(e);

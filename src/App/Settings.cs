@@ -27,6 +27,11 @@ namespace mpvnet
         public bool RemoteAutoLoadSubtitles = true;
         public string RemoteLastSourceId = "";
         public string RemoteLastDownloadDir = "";
+        public string RemoteBrowserViewMode = "Details";
+        public string RemoteBrowserLastIconSize = "LargeIcons";
+        public string RemoteBrowserSortColumn = "Name";
+        public bool RemoteBrowserSortAscending = true;
+        public bool RemoteBrowserFoldersFirst = true;
     }
 
     class SettingsManager

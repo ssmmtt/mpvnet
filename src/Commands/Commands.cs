@@ -195,6 +195,19 @@ namespace mpvnet
 
         public static void QuitWatchLater()
         {
+            if (RemoteBrowserWindow.IsOpen)
+            {
+                bool allowed = true;
+                App.InvokeOnMainThread(() =>
+                {
+                    if (MainForm.Instance != null)
+                        allowed = MainForm.Instance.ConfirmCloseIfRemoteBrowserOpen();
+                });
+
+                if (!allowed)
+                    return;
+            }
+
             string path = Core.GetPropertyString("path");
             if (!string.IsNullOrEmpty(path) && mpvnet.Remote.RemotePlaybackService.IsManagedRemotePath(path))
             {

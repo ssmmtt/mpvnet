@@ -1804,4 +1804,56 @@ msgstr "未找到对应的远程媒体源"
 msgid "Remote playback failed:"
 msgstr "远程播放失败："
 
+msgid "View mode"
+msgstr "查看"
+
+msgid "View options"
+msgstr "视图选项"
+
+msgid "Switch between List and Icon view"
+msgstr "在列表视图与图标视图之间切换"
+
+msgid "Details"
+msgstr "详细信息"
+
+msgid "Medium Icons"
+msgstr "中图标"
+
+msgid "Large Icons"
+msgstr "大图标"
+
+msgid "Extra Large Icons"
+msgstr "超大图标"
+
+msgid "Sort by"
+msgstr "排序方式"
+
+msgid "Sort options"
+msgstr "排序选项"
+
+msgid "Ascending"
+msgstr "升序"
+
+msgid "Descending"
+msgstr "降序"
+
+msgid "Folders first"
+msgstr "文件夹在前"
+
+msgid "Confirm Exit"
+msgstr "确认退出"
+
+msgid "The Remote Media Browser is currently open. Closing the player will also close the Remote Media Browser. Exit anyway?"
+msgstr "远程媒体库窗口当前处于打开状态。关闭播放器主窗口将同时关闭远程媒体库窗口，是否确定退出？"
+
+msgid "The Remote Media Browser is open and a remote download or delete task is currently running. Closing the player will interrupt the task and close both windows. Exit anyway?"
+msgstr "远程媒体库窗口当前处于打开状态，且正在执行远程下载或删除任务。关闭播放器主窗口将中断任务并同时关闭两个窗口，是否确定退出？"
+
+msgid "{0} selected"
+msgstr "已选中 {0} 项"
+
+msgid "Total {0}"
+msgstr "共 {0}"
+
+
 

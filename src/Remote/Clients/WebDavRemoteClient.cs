@@ -34,6 +34,9 @@ namespace mpvnet.Remote.Clients
             try
             {
                 ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                if (ServicePointManager.DefaultConnectionLimit < 64)
+                    ServicePointManager.DefaultConnectionLimit = 64;
+                ServicePointManager.Expect100Continue = false;
             }
             catch { }
         }
@@ -121,15 +124,28 @@ namespace mpvnet.Remote.Clients
             return new Uri(sb.ToString(), UriKind.Absolute);
         }
 
-        HttpWebRequest CreateRequest(Uri uri, string method)
+        const int MetadataTimeoutSeconds = 20;
+        const int StreamOpenTimeoutSeconds = 20;
+
+        HttpWebRequest CreateRequest(Uri uri, string method, string connectionGroup = null)
         {
             var req = (HttpWebRequest)WebRequest.Create(uri);
             req.Method = method;
             req.UserAgent = "mpv.net-remote/1.0";
             req.AllowAutoRedirect = true;
-            req.Timeout = 20000;
+            req.Timeout = MetadataTimeoutSeconds * 1000;
             req.ReadWriteTimeout = 30000;
             req.KeepAlive = true;
+
+            try
+            {
+                if (req.ServicePoint.ConnectionLimit < 64)
+                    req.ServicePoint.ConnectionLimit = 64;
+            }
+            catch { }
+
+            if (!string.IsNullOrEmpty(connectionGroup))
+                req.ConnectionGroupName = connectionGroup;
 
             if (!string.IsNullOrEmpty(Source.Username))
             {
@@ -156,27 +172,44 @@ namespace mpvnet.Remote.Clients
             Uri uri = BuildItemUri(norm, trailingSlash: true);
             byte[] bodyBytes = Encoding.UTF8.GetBytes(PropfindBody);
 
-            HttpWebRequest req = CreateRequest(uri, "PROPFIND");
+            HttpWebRequest req = CreateRequest(uri, "PROPFIND", "dav-meta");
             req.CachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
             req.Headers["Cache-Control"] = "no-cache";
             req.Headers["Depth"] = "1";
             req.ContentType = "application/xml; charset=utf-8";
             req.ContentLength = bodyBytes.Length;
 
-            using (ct.Register(() => { try { req.Abort(); } catch { } }))
+            using (CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                using (Stream reqStream = await req.GetRequestStreamAsync().ConfigureAwait(false))
-                    await reqStream.WriteAsync(bodyBytes, 0, bodyBytes.Length, ct).ConfigureAwait(false);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
+                CancellationToken linkedCt = timeoutCts.Token;
 
-                string xmlText;
-                using (var resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false))
-                using (Stream respStream = resp.GetResponseStream())
-                using (var reader = new StreamReader(respStream, Encoding.UTF8))
+                using (linkedCt.Register(() => { try { req.Abort(); } catch { } }))
                 {
-                    xmlText = await reader.ReadToEndAsync().ConfigureAwait(false);
-                }
+                    try
+                    {
+                        using (Stream reqStream = await req.GetRequestStreamAsync().ConfigureAwait(false))
+                            await reqStream.WriteAsync(bodyBytes, 0, bodyBytes.Length, linkedCt).ConfigureAwait(false);
 
-                return ParsePropfindResponse(xmlText, norm, _basePathPrefix);
+                        string xmlText;
+                        using (var resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false))
+                        using (Stream respStream = resp.GetResponseStream())
+                        using (var reader = new StreamReader(respStream, Encoding.UTF8))
+                        {
+                            xmlText = await reader.ReadToEndAsync().ConfigureAwait(false);
+                        }
+
+                        return ParsePropfindResponse(xmlText, norm, _basePathPrefix);
+                    }
+                    catch (WebException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                    {
+                        throw new TimeoutException($"WebDAV PROPFIND timed out after {MetadataTimeoutSeconds}s.");
+                    }
+                    catch (ObjectDisposedException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                    {
+                        throw new TimeoutException($"WebDAV PROPFIND timed out after {MetadataTimeoutSeconds}s.");
+                    }
+                }
             }
         }
 
@@ -312,20 +345,24 @@ namespace mpvnet.Remote.Clients
         public async Task<long> GetFileSizeAsync(string path, CancellationToken ct)
         {
             Uri uri = BuildItemUri(path, trailingSlash: false);
-            HttpWebRequest req = CreateRequest(uri, "HEAD");
+            HttpWebRequest req = CreateRequest(uri, "HEAD", "dav-meta");
             req.CachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
             req.Headers["Cache-Control"] = "no-cache";
 
-            using (ct.Register(() => { try { req.Abort(); } catch { } }))
+            using (CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                try
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
+                using (timeoutCts.Token.Register(() => { try { req.Abort(); } catch { } }))
                 {
-                    using (var resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false))
-                        return resp.ContentLength;
-                }
-                catch
-                {
-                    return -1;
+                    try
+                    {
+                        using (var resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false))
+                            return resp.ContentLength;
+                    }
+                    catch
+                    {
+                        return -1;
+                    }
                 }
             }
         }
@@ -333,7 +370,7 @@ namespace mpvnet.Remote.Clients
         public async Task<RemoteStreamHandle> OpenReadAsync(string path, long offset, long? length, CancellationToken ct)
         {
             Uri uri = BuildItemUri(path, trailingSlash: false);
-            HttpWebRequest req = CreateRequest(uri, "GET");
+            HttpWebRequest req = CreateRequest(uri, "GET", "dav-stream");
 
             if (offset > 0 || length.HasValue)
             {
@@ -347,22 +384,42 @@ namespace mpvnet.Remote.Clients
             HttpWebResponse resp = null;
             try
             {
-                resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false);
+                using (CancellationTokenSource openTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    openTimeoutCts.CancelAfter(TimeSpan.FromSeconds(StreamOpenTimeoutSeconds));
+                    using (openTimeoutCts.Token.Register(() => { try { req.Abort(); } catch { } }))
+                    {
+                        try
+                        {
+                            resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false);
+                        }
+                        catch (WebException) when (openTimeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                        {
+                            throw new TimeoutException($"WebDAV GET timed out after {StreamOpenTimeoutSeconds}s.");
+                        }
+                    }
+                }
+
                 Stream stream = resp.GetResponseStream();
                 long contentLen = resp.ContentLength;
                 string contentType = resp.ContentType;
 
-                var capturedResp = resp;
-                var capturedReg = reg;
+                HttpWebRequest capturedReq = req;
+                HttpWebResponse capturedResp = resp;
+                CancellationTokenRegistration capturedReg = reg;
                 return new RemoteStreamHandle(stream, contentLen, contentType, () =>
                 {
                     try { capturedReg.Dispose(); } catch { }
+                    // Abort BEFORE disposing so partially read Range streams release the
+                    // ServicePoint connection immediately instead of draining unread bytes.
+                    try { capturedReq.Abort(); } catch { }
                     try { capturedResp.Dispose(); } catch { }
                 });
             }
             catch
             {
                 try { reg.Dispose(); } catch { }
+                try { req.Abort(); } catch { }
                 try { resp?.Dispose(); } catch { }
                 throw;
             }
@@ -375,15 +432,26 @@ namespace mpvnet.Remote.Clients
                 throw new InvalidOperationException("Cannot delete root directory.");
 
             Uri uri = BuildItemUri(norm, trailingSlash: isDirectory);
-            HttpWebRequest req = CreateRequest(uri, "DELETE");
+            HttpWebRequest req = CreateRequest(uri, "DELETE", "dav-meta");
 
-            using (ct.Register(() => { try { req.Abort(); } catch { } }))
+            using (CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                using (var resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false))
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(MetadataTimeoutSeconds));
+                using (timeoutCts.Token.Register(() => { try { req.Abort(); } catch { } }))
                 {
-                    int code = (int)resp.StatusCode;
-                    if (code < 200 || code >= 300)
-                        throw new WebException($"WebDAV DELETE failed with HTTP {code}.");
+                    try
+                    {
+                        using (var resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false))
+                        {
+                            int code = (int)resp.StatusCode;
+                            if (code < 200 || code >= 300)
+                                throw new WebException($"WebDAV DELETE failed with HTTP {code}.");
+                        }
+                    }
+                    catch (WebException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                    {
+                        throw new TimeoutException($"WebDAV DELETE timed out after {MetadataTimeoutSeconds}s.");
+                    }
                 }
             }
         }

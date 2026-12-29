@@ -317,15 +317,7 @@ namespace mpvnet
                 }
             }
 
-            try
-            {
-                lock (RecentFilesLock)
-                    SettingsManager.Save(Settings);
-            }
-            catch (Exception ex)
-            {
-                Terminal.WriteError(ex.ToString());
-            }
+            SaveSettingsSafe();
 
             List<string> filesToDelete;
             lock (TempFilesLock)
@@ -339,6 +331,19 @@ namespace mpvnet
 
             PowerShell.DisposeAll();
             mpvnet.Remote.LocalStreamProxy.ShutdownShared();
+        }
+
+        public static void SaveSettingsSafe()
+        {
+            try
+            {
+                lock (RecentFilesLock)
+                    SettingsManager.Save(Settings);
+            }
+            catch (Exception ex)
+            {
+                Terminal.WriteError(ex.ToString());
+            }
         }
 
         static Dictionary<string, string> _Conf;

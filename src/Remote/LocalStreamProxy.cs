@@ -26,7 +26,36 @@ namespace mpvnet.Remote
             public string RemotePath;
             public string FileName;
             public long KnownSize;
+            public bool IsThumbnail;
             public Func<RemoteSource, IRemoteFileClient> ClientFactory;
+            public readonly object CtsLock = new object();
+            CancellationTokenSource _entryCts;
+
+            public CancellationToken GetEntryToken()
+            {
+                lock (CtsLock)
+                {
+                    if (_entryCts == null)
+                        _entryCts = new CancellationTokenSource();
+                    return _entryCts.Token;
+                }
+            }
+
+            public void ResetEntryCts(bool recreate)
+            {
+                CancellationTokenSource old;
+                lock (CtsLock)
+                {
+                    old = _entryCts;
+                    _entryCts = recreate ? new CancellationTokenSource() : null;
+                }
+
+                if (old != null)
+                {
+                    try { old.Cancel(); } catch { }
+                    try { old.Dispose(); } catch { }
+                }
+            }
         }
 
         static readonly Lazy<LocalStreamProxy> SharedInstance =
@@ -35,12 +64,14 @@ namespace mpvnet.Remote
         public static LocalStreamProxy Instance => SharedInstance.Value;
 
         readonly object _startLock = new object();
+        readonly object _thumbCtsLock = new object();
         readonly Func<RemoteSource, IRemoteFileClient> _defaultClientFactory;
         readonly ConcurrentDictionary<string, ProxyEntry> _entriesById = new ConcurrentDictionary<string, ProxyEntry>(StringComparer.Ordinal);
         readonly ConcurrentDictionary<string, string> _idByKey = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         TcpListener _listener;
         CancellationTokenSource _cts;
+        CancellationTokenSource _thumbCts = new CancellationTokenSource();
         string _token;
         int _port;
         int _nextId;
@@ -92,7 +123,7 @@ namespace mpvnet.Remote
             }
         }
 
-        public string Register(RemoteSource source, string remotePath, string fileName, long knownSize = -1)
+        public string Register(RemoteSource source, string remotePath, string fileName, long knownSize = -1, bool isThumbnail = false)
         {
             if (source == null)
                 throw new ArgumentNullException(nameof(source));
@@ -101,7 +132,7 @@ namespace mpvnet.Remote
 
             string normPath = RemoteSource.NormalizeUnixPath(remotePath);
             string safeName = string.IsNullOrWhiteSpace(fileName) ? "media.bin" : fileName;
-            string lookupKey = (source.Id ?? "") + "|" + normPath;
+            string lookupKey = (isThumbnail ? "thumb|" : "") + (source.Id ?? "") + "|" + normPath;
 
             string id = _idByKey.GetOrAdd(lookupKey, _ =>
                 Interlocked.Increment(ref _nextId).ToString(CultureInfo.InvariantCulture));
@@ -113,10 +144,66 @@ namespace mpvnet.Remote
                 RemotePath = normPath,
                 FileName = safeName,
                 KnownSize = knownSize,
+                IsThumbnail = isThumbnail,
                 ClientFactory = _defaultClientFactory
             };
 
             return $"http://127.0.0.1:{_port}/s/{_token}/{id}/{Uri.EscapeDataString(safeName)}";
+        }
+
+        public void CancelThumbnailStreams()
+        {
+            CancellationTokenSource oldCts;
+            lock (_thumbCtsLock)
+            {
+                oldCts = _thumbCts;
+                _thumbCts = _disposed ? null : new CancellationTokenSource();
+            }
+
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+                try { oldCts.Dispose(); } catch { }
+            }
+
+            foreach (ProxyEntry entry in _entriesById.Values)
+            {
+                if (entry.IsThumbnail)
+                    entry.ResetEntryCts(recreate: !_disposed);
+            }
+        }
+
+        public void CancelThumbnailUrl(string url)
+        {
+            if (!TryGetThumbnailEntry(url, out ProxyEntry entry))
+                return;
+
+            entry.ResetEntryCts(recreate: !_disposed);
+        }
+
+        bool TryGetThumbnailEntry(string url, out ProxyEntry entry)
+        {
+            entry = null;
+            if (!IsProxyUrl(url))
+                return false;
+
+            string prefix = $"http://127.0.0.1:{_port}/s/{_token}/";
+            string rest = url.Substring(prefix.Length);
+            int slash = rest.IndexOf('/');
+            string id = slash >= 0 ? rest.Substring(0, slash) : rest;
+
+            return _entriesById.TryGetValue(id, out entry) && entry.IsThumbnail;
+        }
+
+        CancellationToken GetCurrentThumbnailToken()
+        {
+            lock (_thumbCtsLock)
+            {
+                if (_thumbCts == null || _disposed)
+                    return new CancellationToken(canceled: true);
+
+                return _thumbCts.Token;
+            }
         }
 
         public bool IsProxyUrl(string url)
@@ -141,7 +228,7 @@ namespace mpvnet.Remote
             int slash = rest.IndexOf('/');
             string id = slash >= 0 ? rest.Substring(0, slash) : rest;
 
-            if (!_entriesById.TryGetValue(id, out ProxyEntry entry))
+            if (!_entriesById.TryGetValue(id, out ProxyEntry entry) || entry.IsThumbnail)
                 return false;
 
             sourceId = entry.Source?.Id;
@@ -247,6 +334,17 @@ namespace mpvnet.Remote
                         return;
                     }
 
+                    CancellationToken requestCt = reqCts.Token;
+                    CancellationTokenSource thumbLinkedCts = null;
+                    if (entry.IsThumbnail)
+                    {
+                        thumbLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                            reqCts.Token,
+                            GetCurrentThumbnailToken(),
+                            entry.GetEntryToken());
+                        requestCt = thumbLinkedCts.Token;
+                    }
+
                     string rangeHeader = null;
                     for (int i = 1; i < lines.Length; i++)
                     {
@@ -262,7 +360,19 @@ namespace mpvnet.Remote
                         }
                     }
 
-                    await ServeEntryAsync(netStream, method, entry, rangeHeader, reqCts.Token).ConfigureAwait(false);
+                    try
+                    {
+                        // .NET Framework NetworkStream.ReadAsync/WriteAsync ignore CancellationToken;
+                        // closing the underlying socket forces immediate unblock on cancel/timeout.
+                        using (requestCt.Register(() => { try { tcpClient.Close(); } catch { } }))
+                        {
+                            await ServeEntryAsync(netStream, method, entry, rangeHeader, requestCt).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        try { thumbLinkedCts?.Dispose(); } catch { }
+                    }
                 }
                 catch (OperationCanceledException) { }
                 catch (IOException) { }
@@ -574,8 +684,12 @@ namespace mpvnet.Remote
                 _disposed = true;
 
                 try { _cts?.Cancel(); } catch { }
+                CancelThumbnailStreams();
                 try { _listener?.Stop(); } catch { }
                 try { _cts?.Dispose(); } catch { }
+
+                foreach (ProxyEntry entry in _entriesById.Values)
+                    entry.ResetEntryCts(recreate: false);
 
                 _listener = null;
                 _cts = null;

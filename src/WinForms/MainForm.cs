@@ -36,6 +36,9 @@ namespace mpvnet
         bool _profilesMenuBuilt;
         bool _suppressVoodooForMenu;
         bool _contextMenuWarmedUp;
+        bool _closeConfirmedByPrompt;
+        List<QuitKeyBinding> _quitKeyBindings;
+        string _quitKeyBindingsSource;
         string _lastRecentSignature;
         int _menuShowPending;
         static readonly Stopwatch Clock = Stopwatch.StartNew();
@@ -1077,8 +1080,16 @@ namespace mpvnet
 
                                 System.Windows.Application.Current.Dispatcher.BeginInvoke(
                                     DispatcherPriority.Background, new Action(() => {
-                                        if (!string.IsNullOrEmpty(tempItem.Command))
-                                            App.RunTask(() => Core.Command(tempItem.Command));
+                                        if (string.IsNullOrEmpty(tempItem.Command))
+                                            return;
+
+                                        if (string.Equals(tempItem.Command.Trim(), "quit", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            App.InvokeOnMainThread(() => Close());
+                                            return;
+                                        }
+
+                                        App.RunTask(() => Core.Command(tempItem.Command));
                                     }));
                             }
                             catch (Exception ex) {
@@ -1284,6 +1295,12 @@ namespace mpvnet
                             m.Result = IntPtr.Zero;
                             return;
                         }
+                    }
+                    if (m.Msg == 0x100 && RemoteBrowserWindow.IsOpen && IsQuitKeyDown((int)m.WParam, ModifierKeys))
+                    {
+                        BeginInvoke(new Action(Close));
+                        m.Result = IntPtr.Zero;
+                        return;
                     }
                     if (App.HoldSpeedRight > 1 && App.HoldSpeedVk > 0 && (int)m.WParam == App.HoldSpeedVk)
                     {
@@ -1719,8 +1736,162 @@ namespace mpvnet
             }
         }
 
+        public struct QuitKeyBinding
+        {
+            public int VirtualKey;
+            public Keys Modifiers;
+        }
+
+        public static bool ShouldConfirmCloseOnRemoteBrowserOpen(
+            bool remoteBrowserOpen,
+            CloseReason closeReason,
+            bool initFailed,
+            bool isQuitNeeded,
+            bool alreadyConfirmed)
+        {
+            return remoteBrowserOpen &&
+                   closeReason == CloseReason.UserClosing &&
+                   !initFailed &&
+                   isQuitNeeded &&
+                   !alreadyConfirmed;
+        }
+
+        public static List<QuitKeyBinding> ParseQuitKeyBindings(string inputConfContent)
+        {
+            var result = new List<QuitKeyBinding>();
+            if (string.IsNullOrWhiteSpace(inputConfContent))
+                return result;
+
+            string[] lines = inputConfContent.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string raw in lines)
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#"))
+                    continue;
+
+                int commentIdx = line.IndexOf('#');
+                if (commentIdx >= 0)
+                    line = line.Substring(0, commentIdx).Trim();
+
+                int wsIdx = line.IndexOfAny(new[] { ' ', '\t' });
+                if (wsIdx <= 0)
+                    continue;
+
+                string keySpec = line.Substring(0, wsIdx).Trim();
+                string cmdSpec = line.Substring(wsIdx).Trim();
+                if (keySpec == "_" || !string.Equals(cmdSpec, "quit", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string[] parts = keySpec.Split('+');
+                Keys mods = Keys.None;
+                for (int i = 0; i < parts.Length - 1; i++)
+                {
+                    string mod = parts[i].Trim().ToUpperInvariant();
+                    if (mod == "CTRL" || mod == "CONTROL") mods |= Keys.Control;
+                    else if (mod == "ALT") mods |= Keys.Alt;
+                    else if (mod == "SHIFT") mods |= Keys.Shift;
+                }
+
+                string keyName = parts[parts.Length - 1].Trim();
+                int vk = 0;
+                if (keyName.Length == 1)
+                {
+                    char ch = keyName[0];
+                    if (ch >= 'A' && ch <= 'Z')
+                    {
+                        mods |= Keys.Shift;
+                        vk = ch;
+                    }
+                    else if (ch >= 'a' && ch <= 'z')
+                    {
+                        vk = char.ToUpperInvariant(ch);
+                    }
+                    else
+                    {
+                        vk = GlobalHotkey.ParseVirtualKey(keyName);
+                    }
+                }
+                else
+                {
+                    vk = GlobalHotkey.ParseVirtualKey(keyName);
+                }
+
+                if (vk > 0)
+                    result.Add(new QuitKeyBinding { VirtualKey = vk, Modifiers = mods });
+            }
+
+            return result;
+        }
+
+        public static bool MatchesQuitKeyBinding(IReadOnlyList<QuitKeyBinding> bindings, int vk, Keys modifiers)
+        {
+            if (bindings == null || bindings.Count == 0 || vk <= 0)
+                return false;
+
+            Keys normMods = modifiers & (Keys.Control | Keys.Alt | Keys.Shift);
+            for (int i = 0; i < bindings.Count; i++)
+            {
+                if (bindings[i].VirtualKey == vk && bindings[i].Modifiers == normMods)
+                    return true;
+            }
+
+            return false;
+        }
+
+        bool IsQuitKeyDown(int vk, Keys modifiers)
+        {
+            string conf = Core.InputConfContent ?? "";
+            if (_quitKeyBindings == null || !string.Equals(_quitKeyBindingsSource, conf, StringComparison.Ordinal))
+            {
+                _quitKeyBindingsSource = conf;
+                _quitKeyBindings = ParseQuitKeyBindings(conf);
+            }
+
+            return MatchesQuitKeyBinding(_quitKeyBindings, vk, modifiers);
+        }
+
+        public bool ConfirmCloseIfRemoteBrowserOpen()
+        {
+            if (!RemoteBrowserWindow.IsOpen || _initFailed || !Core.IsQuitNeeded || _closeConfirmedByPrompt)
+                return true;
+
+            string message = RemoteBrowserWindow.HasActiveTransfer
+                ? I18n._("The Remote Media Browser is open and a remote download or delete task is currently running. Closing the player will interrupt the task and close both windows. Exit anyway?")
+                : I18n._("The Remote Media Browser is currently open. Closing the player will also close the Remote Media Browser. Exit anyway?");
+
+            DialogResult result = MessageBox.Show(
+                this,
+                message,
+                I18n._("Confirm Exit"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+
+            if (result == DialogResult.Yes)
+            {
+                _closeConfirmedByPrompt = true;
+                return true;
+            }
+
+            return false;
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (ShouldConfirmCloseOnRemoteBrowserOpen(
+                    RemoteBrowserWindow.IsOpen,
+                    e.CloseReason,
+                    _initFailed,
+                    Core.IsQuitNeeded,
+                    _closeConfirmedByPrompt))
+            {
+                if (!ConfirmCloseIfRemoteBrowserOpen())
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+
             base.OnFormClosing(e);
 
             // Persist user anchor before quit; ignore later size/scale/logo callbacks.
@@ -1766,7 +1937,7 @@ namespace mpvnet
 
             if (e.Button == MouseButtons.Left && (!Core.Border || IsFullscreen) &&
                 ClientSize.Width - e.Location.X < 10 && e.Location.Y < 10)
-                Core.CommandV("quit");
+                Close();
         }
 
         protected override void OnMove(EventArgs e)

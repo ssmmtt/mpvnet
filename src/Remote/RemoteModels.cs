@@ -228,6 +228,8 @@ namespace mpvnet.Remote
             new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "vtt", "lrc" };
 
         bool _isPlaying;
+        System.Windows.Media.ImageSource _thumbnail;
+        bool _isThumbnailLoading;
 
         public string Name { get; set; } = "";
         public string FullPath { get; set; } = "/";
@@ -256,6 +258,81 @@ namespace mpvnet.Remote
                 _isPlaying = value;
                 PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsPlaying)));
                 PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IconText)));
+            }
+        }
+
+        public System.Windows.Media.ImageSource Thumbnail
+        {
+            get => _thumbnail;
+            set
+            {
+                if (ReferenceEquals(_thumbnail, value))
+                    return;
+
+                _thumbnail = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasThumbnail)));
+            }
+        }
+
+        public bool HasThumbnail => _thumbnail != null;
+
+        public bool IsThumbnailLoading
+        {
+            get => _isThumbnailLoading;
+            set
+            {
+                if (_isThumbnailLoading == value)
+                    return;
+
+                _isThumbnailLoading = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsThumbnailLoading)));
+            }
+        }
+
+        public string ItemKind
+        {
+            get
+            {
+                if (IsDirectory) return "Folder";
+                if (IsVideo) return "Video";
+                if (IsAudio) return "Audio";
+                if (IsImage) return "Image";
+                if (IsSubtitle) return "Subtitle";
+                return "File";
+            }
+        }
+
+        public string ExtensionBadgeText
+        {
+            get
+            {
+                if (IsDirectory)
+                    return "";
+
+                string ext = Extension;
+                if (string.IsNullOrEmpty(ext))
+                    return "";
+
+                string upper = ext.ToUpperInvariant();
+                return upper.Length > 6 ? upper.Substring(0, 6) : upper;
+            }
+        }
+
+        public string IconTooltipText
+        {
+            get
+            {
+                var parts = new List<string>();
+                if (!string.IsNullOrWhiteSpace(TypeText))
+                    parts.Add(TypeText);
+                if (!string.IsNullOrWhiteSpace(SizeText))
+                    parts.Add(SizeText);
+                if (!string.IsNullOrWhiteSpace(ModifiedText))
+                    parts.Add(ModifiedText);
+
+                string meta = string.Join(" · ", parts);
+                return string.IsNullOrEmpty(meta) ? (Name ?? "") : (Name ?? "") + "\n" + meta;
             }
         }
 
