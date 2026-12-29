@@ -121,15 +121,50 @@ Assert ($tHelper::FindSidecarCover($aud1, $lookup).Name -eq 'folder.jpg') 'FindS
 Assert ($null -eq $tHelper::FindSidecarCover($dirOnly, $lookup)) 'FindSidecarCover returns null for folders'
 Assert ($null -eq $tHelper::FindSidecarCover($imgOnly, $lookup)) 'FindSidecarCover returns null for images (never self)'
 
-# 5) Thumbnail cache key invalidation + disk cache save/load/prune + PNG decode + ShellThumbnail smoke test
-$k1 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', '/movies/a.mkv', 1000, $d1)
-$k2 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', 'movies\a.mkv', 1000, $d1)
-$kSize = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', '/movies/a.mkv', 1001, $d1)
-$kMod = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', '/movies/a.mkv', 1000, $d2)
-Assert ($k1 -eq $k2 -and $k1.Length -eq 64) 'ComputeCacheKey is deterministic SHA-256 across normalized paths'
-Assert ($k1 -ne $kSize) 'ComputeCacheKey invalidates on file size change'
-Assert ($k1 -ne $kMod) 'ComputeCacheKey invalidates on modified time change'
+# 5) Cross-protocol thumbnail cache key + true LRU / TTL / size prune + InvalidateItems + ShellThumbnail removed
+$d1Sub = $d1.AddTicks(1234567) # SMB FILETIME sub-second precision (123.4567ms)
+$kSmb = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('smb-id', '/ShareA/Movies/EP01.MKV', 1000, $d1Sub)
+$kDav = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('dav-id', '/other/prefix/ep01.mkv', 1000, $d1)
+$kSftp = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('sftp-id', 'ep01.mkv', 1000, $d1)
+$kSize = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('dav-id', '/other/prefix/ep01.mkv', 1001, $d1)
+$kMod = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('dav-id', '/other/prefix/ep01.mkv', 1000, $d2)
+Assert ($kSmb -eq $kDav -and $kDav -eq $kSftp -and $kSmb.Length -eq 64) 'ComputeCacheKey shares SHA-256 across protocols, sources, dirs, case & sub-second ticks'
+Assert ($kSmb -ne $kSize) 'ComputeCacheKey invalidates on file size change'
+Assert ($kSmb -ne $kMod) 'ComputeCacheKey invalidates on modified second change'
 
+# Sidecar cover linkage (shared across protocols, invalidated when cover changes or removed)
+$covSmb = New-RemoteItem 'EP01.JPG' $false 555 $d1Sub
+$covSmb.FullPath = '/ShareA/Movies/EP01.JPG'
+$covDav = New-RemoteItem 'ep01.jpg' $false 555 $d1
+$covDav.FullPath = '/other/prefix/ep01.jpg'
+$covChanged = New-RemoteItem 'ep01.jpg' $false 556 $d1
+$covChanged.FullPath = '/other/prefix/ep01.jpg'
+$kWithCovSmb = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('smb-id', '/ShareA/Movies/EP01.MKV', 1000, $d1Sub, $covSmb)
+$kWithCovDav = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('dav-id', '/other/prefix/ep01.mkv', 1000, $d1, $covDav)
+$kWithCovChanged = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('dav-id', '/other/prefix/ep01.mkv', 1000, $d1, $covChanged)
+Assert ($kWithCovSmb -eq $kWithCovDav) 'ComputeCacheKey shares key across protocols when sidecar cover metadata matches'
+Assert ($kWithCovDav -ne $kSmb) 'ComputeCacheKey distinguishes entry with sidecar cover from bare entry'
+Assert ($kWithCovDav -ne $kWithCovChanged) 'ComputeCacheKey invalidates when sidecar cover metadata changes'
+
+# Private fallback when metadata missing (size <= 0 or ModifiedTime == null or sidecar missing metadata)
+$kNoSize1 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', '/a/01.mkv', 0, $d1)
+$kNoSize2 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s2', '/a/01.mkv', 0, $d1)
+$kNoMod1 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', '/a/01.mkv', 1000, $null)
+$kNoMod2 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', '/b/01.mkv', 1000, $null)
+$kNoModSame = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', 'a\01.mkv', 1000, $null)
+$covBad = New-RemoteItem 'ep01.jpg' $false 0 $null
+$kBadCov1 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s1', '/a/ep01.mkv', 1000, $d1, $covBad)
+$kBadCov2 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey('s2', '/a/ep01.mkv', 1000, $d1, $covBad)
+Assert ($kNoSize1 -ne $kNoSize2) 'ComputeCacheKey falls back to private key when size <= 0'
+Assert ($kNoMod1 -ne $kNoMod2 -and $kNoMod1 -eq $kNoModSame) 'ComputeCacheKey falls back to private key when ModifiedTime is null'
+Assert ($kBadCov1 -ne $kBadCov2) 'ComputeCacheKey falls back to private key when sidecar cover lacks metadata'
+
+# Retention policy constants (500 MB, 365 days, no file-count cap)
+Assert ([mpvnet.Remote.RemoteThumbnailService]::MaxDiskCacheBytes -eq 500MB) 'MaxDiskCacheBytes defaults to 500 MB'
+Assert ([mpvnet.Remote.RemoteThumbnailService]::MaxDiskCacheAgeDays -eq 365) 'MaxDiskCacheAgeDays defaults to 365 days'
+Assert ($null -eq $asm.GetType('mpvnet.ShellThumbnail')) 'ShellThumbnail type removed from assembly'
+
+$k1 = $kSmb
 $tmpCache = Join-Path ([System.IO.Path]::GetTempPath()) ('mpvnet_thumb_test_' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmpCache | Out-Null
 try {
@@ -142,15 +177,90 @@ try {
     $loaded = [mpvnet.Remote.RemoteThumbnailService]::TryLoadFromDiskCache($tmpCache, $k1)
     Assert ($null -ne $loaded -and $loaded.IsFrozen -and $loaded.PixelWidth -eq 32) 'Disk cache reloads frozen BitmapSource'
 
+    # 24h throttled LRU touch on TryLoadFromDiskCache
+    $pK1 = [mpvnet.Remote.RemoteThumbnailService]::GetDiskCachePath($tmpCache, $k1)
+    $oldTouch = [DateTime]::UtcNow.AddHours(-48)
+    [System.IO.File]::SetLastWriteTimeUtc($pK1, $oldTouch)
+    $null = [mpvnet.Remote.RemoteThumbnailService]::TryLoadFromDiskCache($tmpCache, $k1, 24)
+    $afterOldTouch = [System.IO.File]::GetLastWriteTimeUtc($pK1)
+    Assert (($afterOldTouch - $oldTouch).TotalHours -gt 24) 'TryLoadFromDiskCache refreshes timestamp after >24h'
+
+    $recentTouch = [DateTime]::UtcNow.AddHours(-2)
+    [System.IO.File]::SetLastWriteTimeUtc($pK1, $recentTouch)
+    $null = [mpvnet.Remote.RemoteThumbnailService]::TryLoadFromDiskCache($tmpCache, $k1, 24)
+    $afterRecentTouch = [System.IO.File]::GetLastWriteTimeUtc($pK1)
+    Assert ([Math]::Abs(($afterRecentTouch - $recentTouch).TotalMinutes) -lt 1) 'TryLoadFromDiskCache throttles timestamp refresh within 24h'
+
+    # Stale *.tmp cleanup + TTL 365d expiration + no file-count cap + size-based true LRU eviction
+    $staleTmp = Join-Path $tmpCache 'crash.tmp'
+    $freshTmp = Join-Path $tmpCache 'writing.tmp'
+    [System.IO.File]::WriteAllBytes($staleTmp, [byte[]](1, 2, 3))
+    [System.IO.File]::WriteAllBytes($freshTmp, [byte[]](1, 2, 3))
+    [System.IO.File]::SetLastWriteTimeUtc($staleTmp, [DateTime]::UtcNow.AddHours(-2))
+    [System.IO.File]::SetLastWriteTimeUtc($freshTmp, [DateTime]::UtcNow)
+
     [mpvnet.Remote.RemoteThumbnailService]::SaveToDiskCache($tmpCache, $kSize, $srcBmp, 256) | Out-Null
     [mpvnet.Remote.RemoteThumbnailService]::SaveToDiskCache($tmpCache, $kMod, $srcBmp, 256) | Out-Null
-    Start-Sleep -Milliseconds 30
-    $pOld = [mpvnet.Remote.RemoteThumbnailService]::GetDiskCachePath($tmpCache, $k1)
-    [System.IO.File]::SetLastWriteTimeUtc($pOld, [DateTime]::UtcNow.AddDays(-5))
-    $deleted = [mpvnet.Remote.RemoteThumbnailService]::PruneDiskCache($tmpCache, 100MB, 2)
-    Assert ($deleted -eq 1 -and -not (Test-Path $pOld)) 'PruneDiskCache evicts oldest entry when over maxFiles'
+    $pSize = [mpvnet.Remote.RemoteThumbnailService]::GetDiskCachePath($tmpCache, $kSize)
+    $pMod = [mpvnet.Remote.RemoteThumbnailService]::GetDiskCachePath($tmpCache, $kMod)
+    [System.IO.File]::SetLastWriteTimeUtc($pSize, [DateTime]::UtcNow.AddDays(-400))
+    [System.IO.File]::SetLastWriteTimeUtc($pK1, [DateTime]::UtcNow.AddDays(-10))
+    [System.IO.File]::SetLastWriteTimeUtc($pMod, [DateTime]::UtcNow.AddDays(-1))
 
-    # PNG decode & ShellThumbnail smoke test
+    # First pass with huge maxBytes: deletes crash.tmp and expired pSize (400d > 365d), preserves writing.tmp + both fresh jpgs
+    $deletedTtl = [mpvnet.Remote.RemoteThumbnailService]::PruneDiskCache($tmpCache, 100MB, 365, 1)
+    Assert ($deletedTtl -eq 2 -and -not (Test-Path $staleTmp) -and (Test-Path $freshTmp) -and -not (Test-Path $pSize) -and (Test-Path $pK1) -and (Test-Path $pMod)) 'PruneDiskCache removes stale tmp and TTL-expired jpg with no file-count cap'
+
+    # Size-based true LRU eviction: cap to 1 jpg size so oldest (pK1, -10d) is evicted and newest (pMod, -1d) kept
+    $singleLen = (Get-Item $pMod).Length
+    $deletedLru = [mpvnet.Remote.RemoteThumbnailService]::PruneDiskCache($tmpCache, $singleLen, 365, 1)
+    Assert ($deletedLru -eq 1 -and -not (Test-Path $pK1) -and (Test-Path $pMod)) 'PruneDiskCache evicts oldest entry when over maxBytes'
+
+    # GetDiskCacheStats + ClearAllDiskCache
+    $statsBefore = [mpvnet.Remote.RemoteThumbnailService]::GetDiskCacheStats($tmpCache)
+    Assert ($statsBefore.FileCount -eq 1 -and $statsBefore.TotalBytes -eq $singleLen) 'GetDiskCacheStats reports jpg count and total bytes'
+    $clearedAll = [mpvnet.Remote.RemoteThumbnailService]::ClearAllDiskCache($tmpCache)
+    $statsAfter = [mpvnet.Remote.RemoteThumbnailService]::GetDiskCacheStats($tmpCache)
+    Assert ($clearedAll -eq 1 -and $statsAfter.FileCount -eq 0 -and -not (Test-Path $freshTmp)) 'ClearAllDiskCache deletes all jpg and tmp files'
+
+    # InvalidateItems: standalone delete + sidecar cover delete invalidates sibling media
+    $svc = [mpvnet.Remote.RemoteThumbnailService]::new([System.Windows.Threading.Dispatcher]::CurrentDispatcher, $tmpCache)
+    try {
+        $srcObj = New-Object mpvnet.Remote.RemoteSource
+        $srcObj.Id = 'src-inv'
+        $srcObj.Protocol = [mpvnet.Remote.RemoteProtocol]::WebDav
+        $vid1 = New-RemoteItem 'ep01.mp4' $false 2000 $d1
+        $vid2 = New-RemoteItem 'ep02.mp4' $false 3000 $d1
+        $cov1 = New-RemoteItem 'ep01.jpg' $false 400 $d1
+        $allDir = New-Object 'System.Collections.Generic.List[mpvnet.Remote.RemoteFileItem]'
+        $allDir.Add($vid1); $allDir.Add($vid2); $allDir.Add($cov1)
+
+        $kVid1Cov = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey($srcObj.Id, $vid1.FullPath, $vid1.Size, $vid1.ModifiedTime, $cov1)
+        $kVid2 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey($srcObj.Id, $vid2.FullPath, $vid2.Size, $vid2.ModifiedTime)
+        $kCov1 = [mpvnet.Remote.RemoteThumbnailService]::ComputeCacheKey($srcObj.Id, $cov1.FullPath, $cov1.Size, $cov1.ModifiedTime)
+        [mpvnet.Remote.RemoteThumbnailService]::SaveToDiskCache($tmpCache, $kVid1Cov, $srcBmp, 256) | Out-Null
+        [mpvnet.Remote.RemoteThumbnailService]::SaveToDiskCache($tmpCache, $kVid2, $srcBmp, 256) | Out-Null
+        [mpvnet.Remote.RemoteThumbnailService]::SaveToDiskCache($tmpCache, $kCov1, $srcBmp, 256) | Out-Null
+
+        $delCovList = New-Object 'System.Collections.Generic.List[mpvnet.Remote.RemoteFileItem]'
+        $delCovList.Add($cov1)
+        $affected = $null
+        $invCount = $svc.InvalidateItems($srcObj, $delCovList, $allDir, [ref]$affected)
+        Assert ($invCount -eq 2 -and -not (Test-Path ([mpvnet.Remote.RemoteThumbnailService]::GetDiskCachePath($tmpCache, $kCov1))) -and -not (Test-Path ([mpvnet.Remote.RemoteThumbnailService]::GetDiskCachePath($tmpCache, $kVid1Cov)))) 'InvalidateItems removes deleted cover and sibling media cover cache'
+        Assert ($affected.Count -eq 1 -and $affected[0].Name -eq 'ep01.mp4') 'InvalidateItems reports affected sibling media'
+        Assert (Test-Path ([mpvnet.Remote.RemoteThumbnailService]::GetDiskCachePath($tmpCache, $kVid2))) 'InvalidateItems leaves unrelated media cache intact'
+
+        $delVid2List = New-Object 'System.Collections.Generic.List[mpvnet.Remote.RemoteFileItem]'
+        $delVid2List.Add($vid2)
+        $affected2 = $null
+        $invCount2 = $svc.InvalidateItems($srcObj, $delVid2List, $allDir, [ref]$affected2)
+        Assert ($invCount2 -eq 1 -and -not (Test-Path ([mpvnet.Remote.RemoteThumbnailService]::GetDiskCachePath($tmpCache, $kVid2)))) 'InvalidateItems removes deleted standalone video cache'
+    }
+    finally {
+        $svc.Dispose()
+    }
+
+    # PNG decode smoke test
     $tmpPng = Join-Path $tmpCache 'sample.png'
     $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
     $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($srcBmp))
@@ -159,8 +269,6 @@ try {
     $decoded = [mpvnet.Remote.RemoteThumbnailService]::DecodeImageBytes([System.IO.File]::ReadAllBytes($tmpPng), 256)
     Assert ($null -ne $decoded -and $decoded.IsFrozen) 'DecodeImageBytes decodes PNG into frozen BitmapSource'
     Assert ($decoded.PixelWidth -eq 32 -and $decoded.PixelHeight -eq 32) 'DecodeImageBytes preserves native 32x32 size without upscaling'
-    $shellBmp = [mpvnet.ShellThumbnail]::TryExtract($tmpPng, 128)
-    Assert ($null -eq $shellBmp -or $shellBmp.IsFrozen) 'ShellThumbnail.TryExtract completes safely without leaking/crashing'
 }
 finally {
     if (Test-Path $tmpCache) { Remove-Item -Recurse -Force $tmpCache -ErrorAction SilentlyContinue }
@@ -364,6 +472,18 @@ Assert ([mpvnet.MainForm]::MatchesQuitKeyBinding($bindings, [int][System.Windows
 Assert (-not [mpvnet.MainForm]::MatchesQuitKeyBinding($bindings, [int][System.Windows.Forms.Keys]::Q, [System.Windows.Forms.Keys]::Shift)) 'MatchesQuitKeyBinding does not confuse Shift+Q (quit-watch-later)'
 Assert ([mpvnet.MainForm]::MatchesQuitKeyBinding($bindings, [int][System.Windows.Forms.Keys]::X, [System.Windows.Forms.Keys]::Control)) 'MatchesQuitKeyBinding matches Ctrl+x'
 
+# 8b) XAML menu placement check (clear cache items ONLY in ViewMenu, NOT in BlankAreaContextMenu)
+$xamlPath = Join-Path $PSScriptRoot '..\src\WPF\RemoteBrowserWindow.xaml'
+[xml]$xaml = Get-Content -Raw -Encoding UTF8 $xamlPath
+$nsMgr = New-Object System.Xml.XmlNamespaceManager($xaml.NameTable)
+$nsMgr.AddNamespace('p', 'http://schemas.microsoft.com/winfx/2006/xaml/presentation')
+$nsMgr.AddNamespace('x', 'http://schemas.microsoft.com/winfx/2006/xaml')
+$viewMenuNode = $xaml.SelectSingleNode('//p:ContextMenu[@x:Name="ViewMenu"]', $nsMgr)
+$blankMenuNode = $xaml.SelectSingleNode('//p:ContextMenu[@x:Name="BlankAreaContextMenu"]', $nsMgr)
+Assert ($null -ne $viewMenuNode -and $null -ne $viewMenuNode.SelectSingleNode('.//p:MenuItem[@x:Name="ViewMenuClearDirThumbCache"]', $nsMgr)) 'ViewMenu contains ViewMenuClearDirThumbCache'
+Assert ($null -ne $viewMenuNode -and $null -ne $viewMenuNode.SelectSingleNode('.//p:MenuItem[@x:Name="ViewMenuClearAllThumbCache"]', $nsMgr)) 'ViewMenu contains ViewMenuClearAllThumbCache'
+Assert ($null -ne $blankMenuNode -and $null -eq $blankMenuNode.SelectSingleNode('.//*[contains(@x:Name, "Clear") and contains(@x:Name, "Thumb")]', $nsMgr)) 'BlankAreaContextMenu does NOT contain thumbnail cache clear items'
+
 # 9) Chinese localization keys check
 [mpvnet.I18n]::Init('zh')
 $keys = @(
@@ -383,7 +503,16 @@ $keys = @(
     'The Remote Media Browser is currently open. Closing the player will also close the Remote Media Browser. Exit anyway?',
     'The Remote Media Browser is open and a remote download or delete task is currently running. Closing the player will interrupt the task and close both windows. Exit anyway?',
     '{0} selected',
-    'Total {0}'
+    'Total {0}',
+    'Clear current folder thumbnail cache',
+    'Clear all thumbnail cache...',
+    'Clear Thumbnail Cache',
+    'Clear all cached remote thumbnails ({0} files, {1})? Thumbnails will be regenerated on demand when browsing.',
+    'Clear all cached remote thumbnails? Thumbnails will be regenerated on demand when browsing.',
+    'Cleared {0} cached thumbnails in current folder.',
+    'No cached thumbnails to clear in current folder.',
+    'Cleared all {0} cached thumbnails.',
+    'Thumbnail cache is already empty.'
 )
 foreach ($k in $keys) {
     $tr = [mpvnet.I18n]::_($k)

@@ -176,7 +176,6 @@
     <Compile Include="UiShared\Theme.cs" />
     <Compile Include="Scripting\PowerShell.cs" />
     <Compile Include="Native\StockIcon.cs" />
-    <Compile Include="Native\ShellThumbnail.cs" />
     <Compile Include="WPF\CommandPaletteControl.xaml.cs">
       <DependentUpon>CommandPaletteControl.xaml</DependentUpon>
     </Compile>

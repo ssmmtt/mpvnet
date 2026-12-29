@@ -1855,5 +1855,32 @@ msgstr "已选中 {0} 项"
 msgid "Total {0}"
 msgstr "共 {0}"
 
+msgid "Clear current folder thumbnail cache"
+msgstr "清除当前目录缩略图缓存"
+
+msgid "Clear all thumbnail cache..."
+msgstr "清除全部缩略图缓存..."
+
+msgid "Clear Thumbnail Cache"
+msgstr "清除缩略图缓存"
+
+msgid "Clear all cached remote thumbnails ({0} files, {1})? Thumbnails will be regenerated on demand when browsing."
+msgstr "确定清除全部远程缩略图缓存（共 {0} 个文件，{1}）吗？下次浏览时将按需重新生成。"
+
+msgid "Clear all cached remote thumbnails? Thumbnails will be regenerated on demand when browsing."
+msgstr "确定清除全部远程缩略图缓存吗？下次浏览时将按需重新生成。"
+
+msgid "Cleared {0} cached thumbnails in current folder."
+msgstr "已清除当前目录 {0} 个缩略图缓存。"
+
+msgid "No cached thumbnails to clear in current folder."
+msgstr "当前目录没有可清除的缩略图缓存。"
+
+msgid "Cleared all {0} cached thumbnails."
+msgstr "已清除全部 {0} 个缩略图缓存。"
+
+msgid "Thumbnail cache is already empty."
+msgstr "缩略图缓存已为空。"
+
 
 

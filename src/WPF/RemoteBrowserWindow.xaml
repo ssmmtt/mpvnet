@@ -390,6 +390,9 @@
                                     <MenuItem x:Name="ViewMenuMedium" Header="Medium Icons" IsCheckable="True" Tag="MediumIcons" Click="ViewMenuItem_Click" />
                                     <MenuItem x:Name="ViewMenuLarge" Header="Large Icons" IsCheckable="True" Tag="LargeIcons" Click="ViewMenuItem_Click" />
                                     <MenuItem x:Name="ViewMenuExtraLarge" Header="Extra Large Icons" IsCheckable="True" Tag="ExtraLargeIcons" Click="ViewMenuItem_Click" />
+                                    <Separator />
+                                    <MenuItem x:Name="ViewMenuClearDirThumbCache" Header="Clear current folder thumbnail cache" Click="ViewMenuClearDirThumbCache_Click" />
+                                    <MenuItem x:Name="ViewMenuClearAllThumbCache" Header="Clear all thumbnail cache..." Click="ViewMenuClearAllThumbCache_Click" />
                                 </ContextMenu>
                             </Button.ContextMenu>
                         </Button>

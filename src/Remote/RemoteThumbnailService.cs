@@ -24,8 +24,17 @@ namespace mpvnet.Remote
         public const int DefaultMaxSize = 256;
         public const int MemoryCacheCapacity = 300;
         public const long MaxImageBytes = 25L * 1024 * 1024;
-        public const long MaxDiskCacheBytes = 100L * 1024 * 1024;
-        public const int MaxDiskCacheFiles = 2000;
+        public const long MaxDiskCacheBytes = 500L * 1024 * 1024;
+        public const int MaxDiskCacheAgeDays = 365;
+        public const int DiskTouchThrottleHours = 24;
+        public const int StaleTempFileAgeHours = 1;
+        static readonly long UnixEpochTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+
+        public struct DiskCacheStats
+        {
+            public int FileCount;
+            public long TotalBytes;
+        }
         const int JpegQuality = 82;
         const int LightConcurrency = 4;
         const int MpvConcurrencySmb = 2;    // SMB LAN
@@ -92,6 +101,23 @@ namespace mpvnet.Remote
                         if (last != null)
                             _map.Remove(last.Value.Key);
                     }
+                }
+            }
+
+            public bool Remove(string key)
+            {
+                if (string.IsNullOrEmpty(key))
+                    return false;
+
+                lock (_sync)
+                {
+                    LinkedListNode<KeyValuePair<string, BitmapSource>> node;
+                    if (!_map.TryGetValue(key, out node))
+                        return false;
+
+                    _list.Remove(node);
+                    _map.Remove(key);
+                    return true;
                 }
             }
 
@@ -619,11 +645,78 @@ namespace mpvnet.Remote
             return Path.Combine(Core.ConfigFolder, "cache", "remote-thumbs");
         }
 
-        public static string ComputeCacheKey(string sourceId, string fullPath, long size, DateTime? modifiedTime)
+        public static string ExtractNormalizedFileName(string fullPath)
         {
             string normPath = RemoteSource.NormalizeUnixPath(fullPath);
-            long ticks = modifiedTime.HasValue ? modifiedTime.Value.ToUniversalTime().Ticks : 0L;
-            string raw = "v3|" + (sourceId ?? "") + "|" + normPath + "|" + size + "|" + ticks;
+            if (string.IsNullOrEmpty(normPath) || normPath == "/")
+                return "";
+
+            int idx = normPath.LastIndexOf('/');
+            string name = idx >= 0 ? normPath.Substring(idx + 1) : normPath;
+            return (name ?? "").Trim().ToLowerInvariant();
+        }
+
+        public static long? ToUtcUnixSeconds(DateTime? modifiedTime)
+        {
+            if (!modifiedTime.HasValue)
+                return null;
+
+            DateTime utc = modifiedTime.Value.ToUniversalTime();
+            long diff = utc.Ticks - UnixEpochTicks;
+            if (diff >= 0)
+                return diff / TimeSpan.TicksPerSecond;
+
+            long q = diff / TimeSpan.TicksPerSecond;
+            long r = diff % TimeSpan.TicksPerSecond;
+            return r == 0 ? q : q - 1;
+        }
+
+        public static string ComputeCacheKey(
+            string sourceId,
+            string fullPath,
+            long size,
+            DateTime? modifiedTime,
+            RemoteFileItem sidecarCover = null)
+        {
+            string normPath = RemoteSource.NormalizeUnixPath(fullPath);
+            string fileNameLower = ExtractNormalizedFileName(normPath);
+            long? unixSec = ToUtcUnixSeconds(modifiedTime);
+            bool canShare = size > 0 && unixSec.HasValue && !string.IsNullOrEmpty(fileNameLower);
+
+            string coverNormPath = "";
+            string coverNameLower = "";
+            long coverSize = 0;
+            long? coverSec = null;
+
+            if (sidecarCover != null)
+            {
+                string rawCoverPath = string.IsNullOrWhiteSpace(sidecarCover.FullPath)
+                    ? sidecarCover.Name
+                    : sidecarCover.FullPath;
+                coverNormPath = RemoteSource.NormalizeUnixPath(rawCoverPath);
+                coverNameLower = !string.IsNullOrWhiteSpace(sidecarCover.Name)
+                    ? sidecarCover.Name.Trim().ToLowerInvariant()
+                    : ExtractNormalizedFileName(coverNormPath);
+                coverSize = sidecarCover.Size;
+                coverSec = ToUtcUnixSeconds(sidecarCover.ModifiedTime);
+
+                if (!(coverSize > 0 && coverSec.HasValue && !string.IsNullOrEmpty(coverNameLower)))
+                    canShare = false;
+            }
+
+            string raw;
+            if (canShare)
+            {
+                raw = "v4|shared|" + fileNameLower + "|" + size + "|" + unixSec.Value;
+                if (sidecarCover != null)
+                    raw += "|cover|" + coverNameLower + "|" + coverSize + "|" + coverSec.Value;
+            }
+            else
+            {
+                raw = "v4|private|" + (sourceId ?? "") + "|" + normPath + "|" + size + "|" + (unixSec.HasValue ? unixSec.Value : 0L);
+                if (sidecarCover != null)
+                    raw += "|cover|" + coverNormPath + "|" + coverSize + "|" + (coverSec.HasValue ? coverSec.Value : 0L);
+            }
 
             using (SHA256 sha = SHA256.Create())
             {
@@ -736,7 +829,7 @@ namespace mpvnet.Remote
             return Path.Combine(cacheDir, cacheKey + ".jpg");
         }
 
-        public static BitmapSource TryLoadFromDiskCache(string cacheDir, string cacheKey)
+        public static BitmapSource TryLoadFromDiskCache(string cacheDir, string cacheKey, int touchThrottleHours = DiskTouchThrottleHours)
         {
             if (string.IsNullOrWhiteSpace(cacheDir) || string.IsNullOrWhiteSpace(cacheKey))
                 return null;
@@ -751,17 +844,29 @@ namespace mpvnet.Remote
                 if (data.Length == 0)
                     return null;
 
+                BitmapImage bi;
                 using (var ms = new MemoryStream(data, writable: false))
                 {
-                    var bi = new BitmapImage();
+                    bi = new BitmapImage();
                     bi.BeginInit();
                     bi.CacheOption = BitmapCacheOption.OnLoad;
                     bi.StreamSource = ms;
                     bi.EndInit();
                     if (bi.CanFreeze)
                         bi.Freeze();
-                    return bi;
                 }
+
+                // True LRU touch with throttling so frequent hits do not thrash disk metadata.
+                try
+                {
+                    DateTime nowUtc = DateTime.UtcNow;
+                    DateTime lastWriteUtc = File.GetLastWriteTimeUtc(path);
+                    if (touchThrottleHours <= 0 || (nowUtc - lastWriteUtc).TotalHours >= touchThrottleHours)
+                        File.SetLastWriteTimeUtc(path, nowUtc);
+                }
+                catch { }
+
+                return bi;
             }
             catch
             {
@@ -808,7 +913,11 @@ namespace mpvnet.Remote
             }
         }
 
-        public static int PruneDiskCache(string cacheDir, long maxBytes = MaxDiskCacheBytes, int maxFiles = MaxDiskCacheFiles)
+        public static int PruneDiskCache(
+            string cacheDir,
+            long maxBytes = MaxDiskCacheBytes,
+            int maxAgeDays = MaxDiskCacheAgeDays,
+            int staleTempAgeHours = StaleTempFileAgeHours)
         {
             if (string.IsNullOrWhiteSpace(cacheDir) || !Directory.Exists(cacheDir))
                 return 0;
@@ -817,24 +926,58 @@ namespace mpvnet.Remote
             try
             {
                 var dir = new DirectoryInfo(cacheDir);
+                DateTime nowUtc = DateTime.UtcNow;
+
+                // 1. Clean up stale temp files left by crashes or aborted writes.
+                DateTime tmpCutoff = nowUtc.AddHours(-Math.Max(0, staleTempAgeHours));
+                foreach (FileInfo tmp in dir.EnumerateFiles("*.tmp"))
+                {
+                    if (staleTempAgeHours <= 0 || tmp.LastWriteTimeUtc < tmpCutoff)
+                    {
+                        try
+                        {
+                            tmp.Delete();
+                            deleted++;
+                        }
+                        catch { }
+                    }
+                }
+
+                // 2. Remove entries older than TTL (also cleans externally deleted files & legacy v3 cache).
                 List<FileInfo> files = dir.EnumerateFiles("*.jpg")
                     .OrderBy(f => f.LastWriteTimeUtc)
                     .ToList();
 
+                var survivors = new List<FileInfo>(files.Count);
+                DateTime ttlCutoff = maxAgeDays > 0 ? nowUtc.AddDays(-maxAgeDays) : DateTime.MinValue;
                 long totalBytes = 0;
-                foreach (FileInfo f in files)
-                    totalBytes += f.Length;
 
-                int remainingCount = files.Count;
-                for (int i = 0; i < files.Count && (remainingCount > maxFiles || totalBytes > maxBytes); i++)
+                foreach (FileInfo f in files)
                 {
-                    FileInfo victim = files[i];
+                    if (maxAgeDays > 0 && f.LastWriteTimeUtc < ttlCutoff)
+                    {
+                        try
+                        {
+                            f.Delete();
+                            deleted++;
+                            continue;
+                        }
+                        catch { }
+                    }
+
+                    survivors.Add(f);
+                    totalBytes += f.Length;
+                }
+
+                // 3. Enforce disk size cap with true LRU eviction (no file-count cap).
+                for (int i = 0; maxBytes > 0 && i < survivors.Count && totalBytes > maxBytes; i++)
+                {
+                    FileInfo victim = survivors[i];
                     long len = victim.Length;
                     try
                     {
                         victim.Delete();
                         totalBytes -= len;
-                        remainingCount--;
                         deleted++;
                     }
                     catch { }
@@ -843,6 +986,148 @@ namespace mpvnet.Remote
             catch { }
 
             return deleted;
+        }
+
+        public static DiskCacheStats GetDiskCacheStats(string cacheDir)
+        {
+            var stats = new DiskCacheStats();
+            if (string.IsNullOrWhiteSpace(cacheDir) || !Directory.Exists(cacheDir))
+                return stats;
+
+            try
+            {
+                var dir = new DirectoryInfo(cacheDir);
+                foreach (FileInfo f in dir.EnumerateFiles("*.jpg"))
+                {
+                    stats.FileCount++;
+                    stats.TotalBytes += f.Length;
+                }
+            }
+            catch { }
+
+            return stats;
+        }
+
+        public static int ClearAllDiskCache(string cacheDir)
+        {
+            if (string.IsNullOrWhiteSpace(cacheDir) || !Directory.Exists(cacheDir))
+                return 0;
+
+            int deletedJpg = 0;
+            try
+            {
+                var dir = new DirectoryInfo(cacheDir);
+                foreach (FileInfo f in dir.EnumerateFiles("*.jpg"))
+                {
+                    try
+                    {
+                        f.Delete();
+                        deletedJpg++;
+                    }
+                    catch { }
+                }
+
+                foreach (FileInfo tmp in dir.EnumerateFiles("*.tmp"))
+                {
+                    try { tmp.Delete(); }
+                    catch { }
+                }
+            }
+            catch { }
+
+            return deletedJpg;
+        }
+
+        public Task<int> ClearAllCacheAsync()
+        {
+            CancelSession();
+            _memoryCache.Clear();
+            _negativeCache.Clear();
+            lock (_queueLock)
+                _sessionFailedKeys.Clear();
+
+            string dir = DiskCacheDirectory;
+            return Task.Run(() => ClearAllDiskCache(dir));
+        }
+
+        public int InvalidateItems(
+            RemoteSource source,
+            IReadOnlyList<RemoteFileItem> targetItems,
+            IReadOnlyList<RemoteFileItem> allDirectoryItemsBeforeDelete,
+            out List<RemoteFileItem> affectedSiblings)
+        {
+            affectedSiblings = new List<RemoteFileItem>();
+            if (source == null || targetItems == null || targetItems.Count == 0)
+                return 0;
+
+            Dictionary<string, RemoteFileItem> coverLookup =
+                RemoteBrowserSortHelper.BuildCoverLookup(allDirectoryItemsBeforeDelete ?? targetItems);
+
+            var keysToRemove = new HashSet<string>(StringComparer.Ordinal);
+            var targetPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deletedImagePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (RemoteFileItem item in targetItems)
+            {
+                if (item == null || item.IsDirectory)
+                    continue;
+
+                if (!string.IsNullOrEmpty(item.FullPath))
+                    targetPaths.Add(item.FullPath);
+
+                if (item.IsImage && !string.IsNullOrEmpty(item.FullPath))
+                    deletedImagePaths.Add(item.FullPath);
+
+                RemoteFileItem sidecar = RemoteBrowserSortHelper.FindSidecarCover(item, coverLookup);
+                keysToRemove.Add(ComputeCacheKey(source.Id, item.FullPath, item.Size, item.ModifiedTime, sidecar));
+                if (sidecar != null)
+                    keysToRemove.Add(ComputeCacheKey(source.Id, item.FullPath, item.Size, item.ModifiedTime, null));
+            }
+
+            if (deletedImagePaths.Count > 0 && allDirectoryItemsBeforeDelete != null)
+            {
+                foreach (RemoteFileItem sib in allDirectoryItemsBeforeDelete)
+                {
+                    if (sib == null || sib.IsDirectory || targetPaths.Contains(sib.FullPath))
+                        continue;
+
+                    if (!sib.IsVideo && !sib.IsAudio)
+                        continue;
+
+                    RemoteFileItem oldCover = RemoteBrowserSortHelper.FindSidecarCover(sib, coverLookup);
+                    if (oldCover != null && deletedImagePaths.Contains(oldCover.FullPath))
+                    {
+                        keysToRemove.Add(ComputeCacheKey(source.Id, sib.FullPath, sib.Size, sib.ModifiedTime, oldCover));
+                        affectedSiblings.Add(sib);
+                    }
+                }
+            }
+
+            int removedCount = 0;
+            foreach (string key in keysToRemove)
+            {
+                bool removed = _memoryCache.Remove(key);
+                byte ignored;
+                _negativeCache.TryRemove(key, out ignored);
+                lock (_queueLock)
+                    _sessionFailedKeys.Remove(key);
+
+                string diskPath = GetDiskCachePath(DiskCacheDirectory, key);
+                if (File.Exists(diskPath))
+                {
+                    try
+                    {
+                        File.Delete(diskPath);
+                        removed = true;
+                    }
+                    catch { }
+                }
+
+                if (removed)
+                    removedCount++;
+            }
+
+            return removedCount;
         }
 
         public static BitmapSource TryExtractWithHeadlessMpv(string pathOrUrl, bool isAudio, int maxSize = DefaultMaxSize)
@@ -872,9 +1157,15 @@ namespace mpvnet.Remote
                     if (item == null || item.IsDirectory)
                         continue;
 
-                    string key = ComputeCacheKey(source.Id, item.FullPath, item.Size, item.ModifiedTime);
+                    RemoteFileItem cover = RemoteBrowserSortHelper.FindSidecarCover(item, lookup);
                     byte ignored;
+                    string key = ComputeCacheKey(source.Id, item.FullPath, item.Size, item.ModifiedTime, cover);
                     _negativeCache.TryRemove(key, out ignored);
+                    if (cover != null)
+                    {
+                        string bareKey = ComputeCacheKey(source.Id, item.FullPath, item.Size, item.ModifiedTime, null);
+                        _negativeCache.TryRemove(bareKey, out ignored);
+                    }
                 }
             }
 
@@ -895,6 +1186,7 @@ namespace mpvnet.Remote
 
             SafeCancelDispose(oldCts);
             LocalStreamProxy.Instance.CancelThumbnailStreams();
+            SchedulePruneIfDue();
         }
 
         public void CancelSession()
@@ -963,7 +1255,8 @@ namespace mpvnet.Remote
                 if (!item.IsImage && !item.IsVideo && !item.IsAudio)
                     continue;
 
-                string key = ComputeCacheKey(sourceSnapshot.Id, item.FullPath, item.Size, item.ModifiedTime);
+                RemoteFileItem sidecarCover = RemoteBrowserSortHelper.FindSidecarCover(item, coverLookup);
+                string key = ComputeCacheKey(sourceSnapshot.Id, item.FullPath, item.Size, item.ModifiedTime, sidecarCover);
 
                 // Fast path: memory cache hit updates immediately on UI thread.
                 BitmapSource memHit;
@@ -988,7 +1281,7 @@ namespace mpvnet.Remote
                     Index = i,
                     Source = sourceSnapshot,
                     Item = item,
-                    SidecarCover = RemoteBrowserSortHelper.FindSidecarCover(item, coverLookup),
+                    SidecarCover = sidecarCover,
                     CacheKey = key,
                     IsVisible = i >= firstIndex && i <= lastIndex
                 });
@@ -1131,14 +1424,6 @@ namespace mpvnet.Remote
                         bmp = await LoadAndDecodeImageAsync(job.Source, job.Item, ct).ConfigureAwait(false);
                     }
 
-                    // 4. SMB Windows Shell thumbnail fast path
-                    if (bmp == null && job.Source.Protocol == RemoteProtocol.Smb && (job.Item.IsVideo || job.Item.IsAudio))
-                    {
-                        string unc = PrepareAndGetSmbUnc(job.Source, job.Item.FullPath);
-                        if (!string.IsNullOrEmpty(unc))
-                            bmp = ShellThumbnail.TryExtract(unc, DefaultMaxSize, ct);
-                    }
-
                     if (bmp != null)
                     {
                         bmp = ResizeBitmapIfNeeded(bmp, DefaultMaxSize);
@@ -1154,7 +1439,7 @@ namespace mpvnet.Remote
                     _lightGate.Release();
                 }
 
-                // 5. Decoupled fallback to headless libmpv SW renderer queue (never blocks fast light jobs)
+                // 4. Unified headless libmpv SW renderer queue for all protocols (SMB uses direct UNC + higher concurrency)
                 if ((job.Item.IsVideo || job.Item.IsAudio) && !ct.IsCancellationRequested && job.Generation == Volatile.Read(ref _generation))
                 {
                     EnqueueHeavyJob(job, ct);
@@ -1487,7 +1772,7 @@ namespace mpvnet.Remote
             }
 
             string dir = DiskCacheDirectory;
-            Task.Run(() => PruneDiskCache(dir, MaxDiskCacheBytes, MaxDiskCacheFiles));
+            Task.Run(() => PruneDiskCache(dir, MaxDiskCacheBytes, MaxDiskCacheAgeDays, StaleTempFileAgeHours));
         }
 
         static void SafeCancelDispose(CancellationTokenSource cts)

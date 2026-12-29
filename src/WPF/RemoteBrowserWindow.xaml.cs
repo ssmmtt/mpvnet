@@ -44,6 +44,7 @@ namespace mpvnet
         bool _syncingSelection;
         bool _rightClickOnItem;
         bool _pendingForceThumbnailRefresh;
+        bool _clearingThumbCache;
 
         double _iconItemWidth = 176;
         double _iconItemHeight = 166;
@@ -190,6 +191,8 @@ namespace mpvnet
             ViewMenuMedium.Header = I18n._("Medium Icons");
             ViewMenuLarge.Header = I18n._("Large Icons");
             ViewMenuExtraLarge.Header = I18n._("Extra Large Icons");
+            ViewMenuClearDirThumbCache.Header = I18n._("Clear current folder thumbnail cache");
+            ViewMenuClearAllThumbCache.Header = I18n._("Clear all thumbnail cache...");
 
             SortMenuName.Header = I18n._("Name");
             SortMenuModified.Header = I18n._("Modified");
@@ -561,8 +564,9 @@ namespace mpvnet
             HidePathEditor();
 
             long loadGen = ++_loadGeneration;
-            _loadCts = new CancellationTokenSource();
-            CancellationToken ct = _loadCts.Token;
+            CancellationTokenSource loadCts = new CancellationTokenSource();
+            _loadCts = loadCts;
+            CancellationToken ct = loadCts.Token;
 
             SetLoading(true, I18n._("Loading directory..."));
             if (_visibleItems.Count == 0)
@@ -617,7 +621,13 @@ namespace mpvnet
             }
             finally
             {
-                if (loadGen == _loadGeneration && !ct.IsCancellationRequested)
+                bool cancelled = ct.IsCancellationRequested;
+                if (ReferenceEquals(_loadCts, loadCts))
+                {
+                    _loadCts = null;
+                    try { loadCts.Dispose(); } catch { }
+                }
+                if (loadGen == _loadGeneration && !cancelled)
                     SetLoading(false, null);
             }
         }
@@ -918,9 +928,114 @@ namespace mpvnet
         void ViewDropdownButton_Click(object sender, RoutedEventArgs e)
         {
             UpdateViewIndicators();
+            bool busy = _clearingThumbCache || _transferCts != null || _loadCts != null || LoadingBar.Visibility == Visibility.Visible;
+            ViewMenuClearDirThumbCache.IsEnabled = !busy && _activeSource != null && _allCurrentItems.Count > 0 && !IsOnSmbShareListRoot();
+            ViewMenuClearAllThumbCache.IsEnabled = !_clearingThumbCache && _transferCts == null;
             ViewMenu.PlacementTarget = ViewDropdownButton;
             ViewMenu.Placement = PlacementMode.Bottom;
             ViewMenu.IsOpen = true;
+        }
+
+        async void ViewMenuClearDirThumbCache_Click(object sender, RoutedEventArgs e)
+        {
+            if (_clearingThumbCache || _thumbnailService == null || _activeSource == null || _allCurrentItems.Count == 0)
+                return;
+
+            RemoteSource src = _activeSource.Clone();
+            string dirPath = _currentPath;
+            List<RemoteFileItem> snapshot = _allCurrentItems.ToList();
+
+            _clearingThumbCache = true;
+            try
+            {
+                _thumbnailService.CancelSession();
+                int cleared = await Task.Run(() =>
+                {
+                    List<RemoteFileItem> ignored;
+                    return _thumbnailService.InvalidateItems(src, snapshot, snapshot, out ignored);
+                });
+
+                if (_activeSource != null && _activeSource.Id == src.Id &&
+                    string.Equals(_currentPath, dirPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (RemoteFileItem item in _allCurrentItems)
+                    {
+                        item.Thumbnail = null;
+                        item.IsThumbnailLoading = false;
+                    }
+
+                    if (RemoteBrowserSortHelper.IsIconView(_viewMode))
+                        BeginAndScheduleThumbnails(clearNegative: true);
+                }
+
+                string msg = cleared > 0
+                    ? string.Format(I18n._("Cleared {0} cached thumbnails in current folder."), cleared)
+                    : I18n._("No cached thumbnails to clear in current folder.");
+                SetStatus(msg, isError: false, isSuccess: cleared > 0);
+            }
+            catch (Exception ex)
+            {
+                SetStatus(ex.Message, isError: true);
+            }
+            finally
+            {
+                _clearingThumbCache = false;
+            }
+        }
+
+        async void ViewMenuClearAllThumbCache_Click(object sender, RoutedEventArgs e)
+        {
+            if (_clearingThumbCache || _thumbnailService == null)
+                return;
+
+            _clearingThumbCache = true;
+            try
+            {
+                RemoteThumbnailService.DiskCacheStats stats = await Task.Run(
+                    () => RemoteThumbnailService.GetDiskCacheStats(_thumbnailService.DiskCacheDirectory));
+
+                string prompt = stats.FileCount > 0
+                    ? string.Format(
+                        I18n._("Clear all cached remote thumbnails ({0} files, {1})? Thumbnails will be regenerated on demand when browsing."),
+                        stats.FileCount,
+                        RemoteFileItem.FormatSize(stats.TotalBytes))
+                    : I18n._("Clear all cached remote thumbnails? Thumbnails will be regenerated on demand when browsing.");
+
+                MessageBoxResult confirm = MessageBox.Show(
+                    this,
+                    prompt,
+                    I18n._("Clear Thumbnail Cache"),
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question,
+                    MessageBoxResult.No);
+
+                if (confirm != MessageBoxResult.Yes)
+                    return;
+
+                int cleared = await _thumbnailService.ClearAllCacheAsync();
+
+                foreach (RemoteFileItem item in _allCurrentItems)
+                {
+                    item.Thumbnail = null;
+                    item.IsThumbnailLoading = false;
+                }
+
+                if (_activeSource != null && RemoteBrowserSortHelper.IsIconView(_viewMode))
+                    BeginAndScheduleThumbnails(clearNegative: true);
+
+                string msg = cleared > 0
+                    ? string.Format(I18n._("Cleared all {0} cached thumbnails."), cleared)
+                    : I18n._("Thumbnail cache is already empty.");
+                SetStatus(msg, isError: false, isSuccess: cleared > 0);
+            }
+            catch (Exception ex)
+            {
+                SetStatus(ex.Message, isError: true);
+            }
+            finally
+            {
+                _clearingThumbCache = false;
+            }
         }
 
         void ViewMenuItem_Click(object sender, RoutedEventArgs e)
@@ -1656,7 +1771,7 @@ namespace mpvnet
                     progress,
                     ct,
                     item => deleted.Add(item));
-                RemoveDeletedFromView(targetSourceId, targetDirPath, deleted);
+                HandleDeletedItems(targetSource, targetDirPath, deleted);
 
                 string doneMsg = deleted.Count == 1
                     ? I18n._("Deleted:") + " " + deleted[0].Name
@@ -1665,12 +1780,12 @@ namespace mpvnet
             }
             catch (OperationCanceledException)
             {
-                RemoveDeletedFromView(targetSourceId, targetDirPath, deleted);
+                HandleDeletedItems(targetSource, targetDirPath, deleted);
                 SetStatus(I18n._("Delete cancelled."), isError: false);
             }
             catch (Exception ex)
             {
-                RemoveDeletedFromView(targetSourceId, targetDirPath, deleted);
+                HandleDeletedItems(targetSource, targetDirPath, deleted);
                 SetStatus(I18n._("Delete failed:") + " " + ex.Message, isError: true);
             }
             finally
@@ -1682,6 +1797,44 @@ namespace mpvnet
                 CancelLoadButton.Visibility = Visibility.Collapsed;
                 UpdateActionButtons();
             }
+        }
+
+        void HandleDeletedItems(RemoteSource targetSource, string dirPath, List<RemoteFileItem> deleted)
+        {
+            if (deleted == null || deleted.Count == 0)
+                return;
+
+            bool isCurrentDir = _activeSource != null && targetSource != null &&
+                                _activeSource.Id == targetSource.Id &&
+                                string.Equals(_currentPath, dirPath, StringComparison.OrdinalIgnoreCase);
+
+            List<RemoteFileItem> dirBeforeDelete = isCurrentDir ? _allCurrentItems.ToList() : deleted;
+            List<RemoteFileItem> affectedSiblings = null;
+            if (_thumbnailService != null && targetSource != null)
+            {
+                if (isCurrentDir)
+                    _thumbnailService.CancelSession();
+
+                try
+                {
+                    _thumbnailService.InvalidateItems(targetSource, deleted, dirBeforeDelete, out affectedSiblings);
+                }
+                catch { }
+            }
+
+            if (affectedSiblings != null)
+            {
+                foreach (RemoteFileItem sib in affectedSiblings)
+                {
+                    sib.Thumbnail = null;
+                    sib.IsThumbnailLoading = false;
+                }
+            }
+
+            RemoveDeletedFromView(targetSource != null ? targetSource.Id : "", dirPath, deleted);
+
+            if (isCurrentDir && RemoteBrowserSortHelper.IsIconView(_viewMode))
+                BeginAndScheduleThumbnails(clearNegative: false);
         }
 
         void RemoveDeletedFromView(string sourceId, string dirPath, List<RemoteFileItem> deleted)
