@@ -30,6 +30,7 @@ namespace mpvnet
         string _sortColumn = "Name";
         bool _sortAscending = true;
         CancellationTokenSource _loadCts;
+        long _loadGeneration;
         CancellationTokenSource _transferCts;
         bool _suppressOptionSave = true;
 
@@ -411,12 +412,35 @@ namespace mpvnet
             return "/";
         }
 
+        public static bool IsCurrentDirectoryLoad(
+            long requestGen,
+            long currentGen,
+            bool isCancelled,
+            string targetSourceId,
+            string activeSourceId,
+            string targetPath,
+            string activePath)
+        {
+            if (isCancelled || requestGen != currentGen)
+                return false;
+
+            if (string.IsNullOrWhiteSpace(targetSourceId) || string.IsNullOrWhiteSpace(activeSourceId))
+                return false;
+
+            if (!string.Equals(targetSourceId.Trim(), activeSourceId.Trim(), StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            string normTarget = RemoteSource.NormalizeUnixPath(targetPath);
+            string normActive = RemoteSource.NormalizeUnixPath(activePath);
+            return string.Equals(normTarget, normActive, StringComparison.OrdinalIgnoreCase);
+        }
+
         async void NavigateToPath(string path, bool recordHistory, bool forceRefresh = false)
         {
             if (_activeSource == null)
                 return;
 
-            CancelActiveLoad();
+            CancelActiveLoad(userCancelled: false);
 
             RemoteSource targetSource = _activeSource;
             string normPath = RemoteSource.NormalizeUnixPath(path);
@@ -432,6 +456,7 @@ namespace mpvnet
             UpdateNavButtons();
             HidePathEditor();
 
+            long loadGen = ++_loadGeneration;
             _loadCts = new CancellationTokenSource();
             CancellationToken ct = _loadCts.Token;
 
@@ -450,7 +475,7 @@ namespace mpvnet
                         listed = await client.ListDirectoryAsync(normPath, ct);
                 }
 
-                if (ct.IsCancellationRequested || _activeSource == null || _activeSource.Id != targetSource.Id)
+                if (!IsCurrentDirectoryLoad(loadGen, _loadGeneration, ct.IsCancellationRequested, targetSource.Id, _activeSource?.Id, normPath, _currentPath))
                     return;
 
                 _allCurrentItems.Clear();
@@ -466,10 +491,16 @@ namespace mpvnet
             }
             catch (OperationCanceledException)
             {
+                if (!IsCurrentDirectoryLoad(loadGen, _loadGeneration, ct.IsCancellationRequested, targetSource.Id, _activeSource?.Id, normPath, _currentPath))
+                    return;
+
                 SetStatus(I18n._("Loading cancelled."), isError: false);
             }
             catch (Exception ex)
             {
+                if (!IsCurrentDirectoryLoad(loadGen, _loadGeneration, ct.IsCancellationRequested, targetSource.Id, _activeSource?.Id, normPath, _currentPath))
+                    return;
+
                 _allCurrentItems.Clear();
                 _visibleItems.Clear();
                 string errMsg = I18n._("Failed to load directory:") + " " + ex.Message;
@@ -478,7 +509,7 @@ namespace mpvnet
             }
             finally
             {
-                if (!ct.IsCancellationRequested)
+                if (loadGen == _loadGeneration && !ct.IsCancellationRequested)
                     SetLoading(false, null);
             }
         }
@@ -660,8 +691,9 @@ namespace mpvnet
                 StatusText.Foreground = Theme.Foreground2;
         }
 
-        void CancelActiveLoad()
+        void CancelActiveLoad(bool userCancelled = false)
         {
+            _loadGeneration++;
             try { _loadCts?.Cancel(); } catch { }
             try { _loadCts?.Dispose(); } catch { }
             _loadCts = null;
@@ -670,6 +702,8 @@ namespace mpvnet
                 LoadingBar.Visibility = Visibility.Collapsed;
                 CancelLoadButton.Visibility = Visibility.Collapsed;
             }
+            if (userCancelled)
+                SetStatus(I18n._("Loading cancelled."), isError: false);
         }
 
         void CancelActiveTransfer()
@@ -682,7 +716,7 @@ namespace mpvnet
             if (_transferCts != null)
                 CancelActiveTransfer();
             else
-                CancelActiveLoad();
+                CancelActiveLoad(userCancelled: true);
         }
 
         void BackButton_Click(object sender, RoutedEventArgs e)
