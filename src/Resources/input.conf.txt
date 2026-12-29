@@ -169,7 +169,7 @@ l       ab-loop                                       #menu: Tools > Set/clear A
 L       cycle-values loop-file inf no                 #menu: Tools > Toggle infinite file looping
 _       playlist-shuffle                              #menu: Tools > Shuffle Playlist
 Ctrl+h  cycle-values hwdec auto no                    #menu: Tools > Toggle Hardware Decoding
-Q       quit-watch-later                              #menu: Tools > Exit Watch Later
+Q       script-message-to mpvnet quit-watch-later     #menu: Tools > Exit Watch Later
 e       script-message-to mpvnet show-in-explorer     #menu: Tools > Show current file in File Explorer
 
 _ script-message-to mpvnet shell-execute https://mpv.io                    #menu: Help > Website mpv

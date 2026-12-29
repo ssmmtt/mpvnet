@@ -97,6 +97,8 @@ namespace mpvnet.Remote.Clients
 
         public string TryGetDirectPlayPath(string path) => null;
 
+        public void PrepareDirectPlay(string path) { }
+
         public Uri BuildItemUri(string virtualPath, bool trailingSlash = false)
         {
             string norm = NormalizePath(virtualPath);

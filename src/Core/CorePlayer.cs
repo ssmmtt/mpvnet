@@ -164,6 +164,9 @@ namespace mpvnet
             if (err < 0)
                 throw new Exception("mpv_initialize error" + BR2 + GetError(err) + BR);
 
+            // Capture user intent from mpv defaults + mpv.conf before per-file remote options suppress watch_later.
+            App.SavePositionOnQuit = GetPropertyBool("save-position-on-quit");
+
             if (App.ShowLogo)
             {
                 CommandV("change-list", "script-opts", "append", "osc-idlescreen=no");
@@ -278,6 +281,10 @@ namespace mpvnet
                 case "fullscreen": Fullscreen = value == "yes"; break;
                 case "gpu-api": GPUAPI = value; break;
                 case "keepaspect-window": KeepaspectWindow = value == "yes"; break;
+                case "save-position-on-quit":
+                    App.SavePositionOnQuit = string.Equals(value, "yes", StringComparison.OrdinalIgnoreCase) ||
+                                             string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+                    break;
                 case "screen":
                     {
                         if (int.TryParse(value, out int screen))
@@ -981,7 +988,8 @@ namespace mpvnet
                         return;
                 }
 
-                if (SubtitleTrackUi.WatchLaterHasSid(ConfigFolder, path))
+                if (SubtitleTrackUi.WatchLaterHasSid(ConfigFolder, path) ||
+                    mpvnet.Remote.RemotePlaybackService.HasSavedSubtitleChoice(path))
                     return;
 
                 string raw;

@@ -343,5 +343,6 @@ namespace mpvnet.Remote
         Task<RemoteStreamHandle> OpenReadAsync(string path, long offset, long? length, CancellationToken ct);
         Task DeleteAsync(string path, bool isDirectory, CancellationToken ct);
         string TryGetDirectPlayPath(string path);
+        void PrepareDirectPlay(string path);
     }
 }

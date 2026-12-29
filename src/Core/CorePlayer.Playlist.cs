@@ -153,6 +153,8 @@ namespace mpvnet
 
             LastLoad = DateTime.Now;
 
+            bool loadedLocalOrUrl = false;
+
             for (int i = 0; i < files.Length; i++)
             {
                 string file = files[i];
@@ -165,6 +167,15 @@ namespace mpvnet
 
                 file = ConvertFilePath(file);
 
+                if (mpvnet.Remote.RemoteUri.IsRemoteUri(file))
+                {
+                    string remoteUri = file;
+                    bool itemAppend = append || i > 0;
+                    App.RunTask(() => mpvnet.Remote.RemotePlaybackService.PlayRemoteUri(remoteUri, itemAppend, isResume: false));
+                    continue;
+                }
+
+                loadedLocalOrUrl = true;
                 string ext = file.Ext();
 
                 if (ext == "lnk")
@@ -197,7 +208,7 @@ namespace mpvnet
                 }
             }
 
-            if (string.IsNullOrEmpty(GetPropertyString("path")))
+            if (loadedLocalOrUrl && string.IsNullOrEmpty(GetPropertyString("path")))
                 SetPropertyInt("playlist-pos", 0);
         }
 
@@ -301,6 +312,9 @@ namespace mpvnet
                     return;
 
                 path = ConvertFilePath(path);
+
+                if (mpvnet.Remote.RemotePlaybackService.IsManagedRemotePath(path))
+                    return;
 
                 string dir;
                 List<string> files;

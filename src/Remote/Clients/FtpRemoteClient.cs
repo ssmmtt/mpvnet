@@ -26,6 +26,8 @@ namespace mpvnet.Remote.Clients
 
         public string TryGetDirectPlayPath(string path) => null;
 
+        public void PrepareDirectPlay(string path) { }
+
         AsyncFtpClient CreateClient()
         {
             string host = (Source.Host ?? "").Trim();

@@ -234,6 +234,8 @@
       <DependentUpon>RemoteBrowserWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="Remote\RemoteModels.cs" />
+    <Compile Include="Remote\RemoteUri.cs" />
+    <Compile Include="Remote\RemotePlaybackStateStore.cs" />
     <Compile Include="Remote\RemoteSecretProtector.cs" />
     <Compile Include="Remote\LocalStreamProxy.cs" />
     <Compile Include="Remote\RemoteClientFactory.cs" />

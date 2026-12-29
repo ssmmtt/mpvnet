@@ -47,6 +47,7 @@ namespace mpvnet
                 case "playlist-last": PlaylistLast(); break;
                 case "playlist-random": PlaylistRandom(); break;
                 case "quick-bookmark": QuickBookmark(); break;
+                case "quit-watch-later": QuitWatchLater(); break;
                 case "reg-file-assoc": if (args.Length > 0) RegisterFileAssociations(args[0]); break;
                 case "scale-window":
                     if (args.Length > 0 && float.TryParse(args[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float factor))
@@ -173,13 +174,36 @@ namespace mpvnet
                 foreach (string entry in App.GetRecentFilesSnapshot())
                 {
                     string path = App.GetTitleAndPath(entry).Path;
-                    if (!string.IsNullOrEmpty(path) && (CorePlayer.IsRemotePath(path) || File.Exists(path)))
+                    if (string.IsNullOrEmpty(path))
+                        continue;
+
+                    if (mpvnet.Remote.RemoteUri.IsRemoteUri(path))
+                    {
+                        string remoteUri = path;
+                        App.RunTask(() => mpvnet.Remote.RemotePlaybackService.PlayRemoteUri(remoteUri, append: false, isResume: false));
+                        break;
+                    }
+
+                    if (CorePlayer.IsRemotePath(path) || File.Exists(path))
                     {
                         Core.LoadFiles(new[] { path }, true, false);
                         break;
                     }
                 }
             }
+        }
+
+        public static void QuitWatchLater()
+        {
+            string path = Core.GetPropertyString("path");
+            if (!string.IsNullOrEmpty(path) && mpvnet.Remote.RemotePlaybackService.IsManagedRemotePath(path))
+            {
+                mpvnet.Remote.RemotePlaybackService.FlushActivePlaybackState(forceSave: true);
+                Core.CommandV("quit");
+                return;
+            }
+
+            Core.CommandV("quit-watch-later");
         }
 
         public static void ShowInfo()

@@ -1121,17 +1121,24 @@ namespace mpvnet
 
             path = Core.ConvertFilePath(path);
 
-            if (path.Contains("://"))
+            if (mpvnet.Remote.RemotePlaybackService.TryBuildRecentEntry(path, out string remoteRecentEntry))
             {
-                string title = Core.GetPropertyString("media-title");
-
-                if (!string.IsNullOrEmpty(title) && path != title)
-                    path = path + "|" + title;
+                App.AddRecentFile(remoteRecentEntry);
             }
+            else
+            {
+                if (path.Contains("://"))
+                {
+                    string title = Core.GetPropertyString("media-title");
 
-            if (!string.IsNullOrEmpty(path) && path != @"bd://" && path != @"dvd://" &&
-                !mpvnet.Remote.LocalStreamProxy.IsSharedProxyUrl(path))
-                App.AddRecentFile(path);
+                    if (!string.IsNullOrEmpty(title) && path != title)
+                        path = path + "|" + title;
+                }
+
+                if (!string.IsNullOrEmpty(path) && path != @"bd://" && path != @"dvd://" &&
+                    !mpvnet.Remote.LocalStreamProxy.IsSharedProxyUrl(path))
+                    App.AddRecentFile(path);
+            }
 
         }
 
@@ -1733,6 +1740,8 @@ namespace mpvnet
 
             if (Core.Handle != IntPtr.Zero && Core.NamedHandle != IntPtr.Zero)
             {
+                mpvnet.Remote.RemotePlaybackService.FlushActivePlaybackState();
+
                 if (Core.IsQuitNeeded)
                     Core.CommandV("quit");
 

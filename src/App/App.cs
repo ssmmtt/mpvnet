@@ -86,6 +86,7 @@ namespace mpvnet
         public static bool RememberSpeed { get; set; } = true;
         public static bool RememberVolume { get; set; } = true;
         public static bool RememberWindowPosition { get; set; } = true;
+        public static bool SavePositionOnQuit { get; set; } = true;
         public static bool ShowLogo { get; set; } = true;
         public static bool ShowSantaLogo { get; set; } = true;
         public static bool SpeedBoosting { get; set; }

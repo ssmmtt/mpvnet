@@ -1798,4 +1798,10 @@ msgstr "{0} 个媒体，{1} 个文件夹"
 msgid "{0} files, {1} folders"
 msgstr "{0} 个文件，{1} 个文件夹"
 
+msgid "Remote source not found"
+msgstr "未找到对应的远程媒体源"
+
+msgid "Remote playback failed:"
+msgstr "远程播放失败："
+
 

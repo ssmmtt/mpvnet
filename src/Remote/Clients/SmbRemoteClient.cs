@@ -128,6 +128,18 @@ namespace mpvnet.Remote.Clients
 
         public string TryGetDirectPlayPath(string path) => MapVirtualToUnc(path);
 
+        public void PrepareDirectPlay(string path)
+        {
+            if (string.IsNullOrEmpty(_host))
+                return;
+
+            string norm = NormalizePath(path);
+            if (string.IsNullOrEmpty(_shareName) && norm == "/")
+                return;
+
+            EnsureAuthenticated(GetShareRootUnc(norm), false);
+        }
+
         public string MapVirtualToUnc(string virtualPath)
         {
             if (string.IsNullOrEmpty(_host))
