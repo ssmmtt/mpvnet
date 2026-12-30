@@ -1,4 +1,14 @@
 
+# v6.5.1.0
+
+### 新增功能
+- **视频缩略图坏帧跳过与同句柄多点关键帧优选**：无头 `libmpv` 抽帧后裁去外缘 15%（避开四角水印与电影黑边），在中心 70% 主体区域检测近纯黑、闪白过曝与纯色低反差坏帧；默认 `start=10%` 清晰时零额外开销，判定为坏帧时在同一已打开的句柄内依次按关键帧跳转 `25%`、`45%`、`65%` 择优取帧，保留 `v4|` 缓存键不变。
+- **全协议整目录静默后台预取**：图标视图完成可视区加载后，对 SMB / WebDAV / FTP / SFTP 全部协议自动按「可视区 → 邻近半屏 → 下方由近及远 → 上方由近及远」顺序在后台静默预取整目录媒体缩略图（播放期间持续运行，滚动时可视区即时插队）；超 300 项大目录的离屏条目仅落盘与写入 LRU 而不强绑 UI。
+- **远程媒体库鼠标侧键前进/后退导航**：支持在远程媒体库窗口内使用鼠标侧键（`XButton1` 后退 / `XButton2` 前进）以及 `BrowserBack` / `BrowserForward` / `Alt+←` / `Alt+→` 快速历史导航。
+
+### 重要修复与体验优化
+- **修复大目录缩略图预取期间内存持续增长**：关闭无头 `libmpv` 6 个内置 Lua 脚本、限制 `vd-lavc-threads=1` 与 `cache=no`（`demuxer-max-bytes=2MiB`）、改用 `mpv_terminate_destroy` 并实现有界 worker 复用池（文件间经 `stop` + `MPV_EVENT_END_FILE` 彻底复位避免串帧，空闲 10 秒自动回收，故障/超时句柄绝不回池）；修复 `DecodeImageBytes` / `TryLoadFromDiskCache` / `TransformedBitmap` 固定 LOH 大数组问题；补充 `LocalStreamProxy.UnregisterThumbnailUrl` 清理已完成缩略图代理条目，并将 SMB 离屏 Tier 2 后台预取并发收敛为 1。
+
 # v6.5.0.0
 
 ### 新增功能
