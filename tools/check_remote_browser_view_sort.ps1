@@ -410,11 +410,270 @@ try {
         $bmpV2.CopyPixels([System.Windows.Int32Rect]::new(8, 8, 1, 1), $pb, 4, 0)
         Assert ($pb[0] -gt 180 -and $pb[2] -lt 40 -and $pb[1] -lt 40) "v2.avi hits start=10% blue frame without stale bleed (got R=$($pb[2]) G=$($pb[1]) B=$($pb[0]))"
     }
+
+    # 6c) FrameQuality unit tests (bad frames vs good frames, watermarked black corner crop)
+    function New-TestBgra([int]$w, [int]$h, [string]$kind) {
+        $stride = $w * 4
+        $buf = New-Object byte[] ($stride * $h)
+        for ($y = 0; $y -lt $h; $y++) {
+            for ($x = 0; $x -lt $w; $x++) {
+                $i = $y * $stride + $x * 4
+                $b = 0; $g = 0; $r = 0
+                switch ($kind) {
+                    'black' { $b = 2; $g = 2; $r = 2 }
+                    'black_wm' {
+                        $b = 2; $g = 2; $r = 2
+                        if (($y -lt 8 -or $y -ge $h - 8) -and ($x -lt 10 -or $x -ge $w - 10)) { $b = 250; $g = 250; $r = 250 }
+                    }
+                    'white' { $b = 252; $g = 250; $r = 248 }
+                    'gray' { $b = 128; $g = 128; $r = 128 }
+                    'scene' {
+                        if ($x -lt ($w / 2)) { $b = 40; $g = [byte](160 + ($y % 60)); $r = 30 }
+                        else { $b = [byte](160 + ($y % 60)); $g = 50; $r = [byte](20 + ($x % 40)) }
+                    }
+                    'dark_subject' {
+                        $b = 18; $g = 14; $r = 12
+                        if ($x -ge 22 -and $x -lt 42 -and $y -ge 22 -and $y -lt 42) { $b = 100; $g = 150; $r = 185 }
+                    }
+                }
+                $buf[$i] = $b; $buf[$i + 1] = $g; $buf[$i + 2] = $r; $buf[$i + 3] = 255
+            }
+        }
+        return ,$buf
+    }
+
+    $qBlack = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality((New-TestBgra 64 64 'black'), 64, 64, 256)
+    $qBlackWm = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality((New-TestBgra 64 64 'black_wm'), 64, 64, 256)
+    $qWhite = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality((New-TestBgra 64 64 'white'), 64, 64, 256)
+    $qGray = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality((New-TestBgra 64 64 'gray'), 64, 64, 256)
+    $qScene = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality((New-TestBgra 64 64 'scene'), 64, 64, 256)
+    $qNight = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality((New-TestBgra 64 64 'dark_subject'), 64, 64, 256)
+    Assert $qBlack.IsBadFrame 'EvaluateFrameQuality flags pure black as bad'
+    Assert $qBlackWm.IsBadFrame 'EvaluateFrameQuality flags watermarked black as bad (corner crop)'
+    Assert $qWhite.IsBadFrame 'EvaluateFrameQuality flags washed-out white as bad'
+    Assert $qGray.IsBadFrame 'EvaluateFrameQuality flags flat gray as bad'
+    Assert (-not $qScene.IsBadFrame) 'EvaluateFrameQuality accepts colorful high-contrast scene'
+    Assert (-not $qNight.IsBadFrame -and $qNight.Score -gt $qBlack.Score) 'EvaluateFrameQuality accepts dark night scene with bright center subject'
+
+    # 6d) Real libmpv multi-point keyframe seek skipping bad 10% (and 25%) frames
+    function New-MultiSceneAvi([string]$path, [string[]]$frameKinds) {
+        $w = 64; $h = 64; $stride = $w * 3; $frameBytes = $stride * $h; $n = $frameKinds.Length
+        $ms = New-Object System.IO.MemoryStream; $bw = New-Object System.IO.BinaryWriter($ms)
+        $moviMs = New-Object System.IO.MemoryStream; $moviBw = New-Object System.IO.BinaryWriter($moviMs)
+        $moviBw.Write([System.Text.Encoding]::ASCII.GetBytes('movi'))
+        for ($f = 0; $f -lt $n; $f++) {
+            $moviBw.Write([System.Text.Encoding]::ASCII.GetBytes('00db'))
+            $moviBw.Write([uint32]$frameBytes)
+            $bgra = New-TestBgra $w $h $frameKinds[$f]
+            $buf = New-Object byte[] $frameBytes
+            for ($y = 0; $y -lt $h; $y++) {
+                for ($x = 0; $x -lt $w; $x++) {
+                    $si = $y * ($w * 4) + $x * 4
+                    $di = $y * $stride + $x * 3
+                    $buf[$di] = $bgra[$si]; $buf[$di + 1] = $bgra[$si + 1]; $buf[$di + 2] = $bgra[$si + 2]
+                }
+            }
+            $moviBw.Write($buf)
+        }
+        $moviData = $moviMs.ToArray()
+        $strh = New-Object byte[] 56
+        [System.Text.Encoding]::ASCII.GetBytes('vids').CopyTo($strh, 0); [System.Text.Encoding]::ASCII.GetBytes('DIB ').CopyTo($strh, 4)
+        [BitConverter]::GetBytes([uint32]1).CopyTo($strh, 20); [BitConverter]::GetBytes([uint32]1).CopyTo($strh, 24)
+        [BitConverter]::GetBytes([uint32]$n).CopyTo($strh, 32); [BitConverter]::GetBytes([uint32]$frameBytes).CopyTo($strh, 36)
+        $strf = New-Object byte[] 40
+        [BitConverter]::GetBytes([uint32]40).CopyTo($strf, 0); [BitConverter]::GetBytes([int32]$w).CopyTo($strf, 4); [BitConverter]::GetBytes([int32]$h).CopyTo($strf, 8)
+        [BitConverter]::GetBytes([uint16]1).CopyTo($strf, 12); [BitConverter]::GetBytes([uint16]24).CopyTo($strf, 14); [BitConverter]::GetBytes([uint32]$frameBytes).CopyTo($strf, 20)
+        $strlMs = New-Object System.IO.MemoryStream; $strlBw = New-Object System.IO.BinaryWriter($strlMs)
+        $strlBw.Write([System.Text.Encoding]::ASCII.GetBytes('strl'))
+        $strlBw.Write([System.Text.Encoding]::ASCII.GetBytes('strh')); $strlBw.Write([uint32]$strh.Length); $strlBw.Write($strh)
+        $strlBw.Write([System.Text.Encoding]::ASCII.GetBytes('strf')); $strlBw.Write([uint32]$strf.Length); $strlBw.Write($strf)
+        $strlData = $strlMs.ToArray()
+        $avih = New-Object byte[] 56
+        [BitConverter]::GetBytes([uint32]1000000).CopyTo($avih, 0); [BitConverter]::GetBytes([uint32]0x10).CopyTo($avih, 12)
+        [BitConverter]::GetBytes([uint32]$n).CopyTo($avih, 16); [BitConverter]::GetBytes([uint32]1).CopyTo($avih, 24)
+        [BitConverter]::GetBytes([uint32]$frameBytes).CopyTo($avih, 28); [BitConverter]::GetBytes([uint32]$w).CopyTo($avih, 32); [BitConverter]::GetBytes([uint32]$h).CopyTo($avih, 36)
+        $hdrlMs = New-Object System.IO.MemoryStream; $hdrlBw = New-Object System.IO.BinaryWriter($hdrlMs)
+        $hdrlBw.Write([System.Text.Encoding]::ASCII.GetBytes('hdrl'))
+        $hdrlBw.Write([System.Text.Encoding]::ASCII.GetBytes('avih')); $hdrlBw.Write([uint32]$avih.Length); $hdrlBw.Write($avih)
+        $hdrlBw.Write([System.Text.Encoding]::ASCII.GetBytes('LIST')); $hdrlBw.Write([uint32]$strlData.Length); $hdrlBw.Write($strlData)
+        $hdrlData = $hdrlMs.ToArray()
+        $riffSize = 4 + (8 + $hdrlData.Length) + (8 + $moviData.Length)
+        $bw.Write([System.Text.Encoding]::ASCII.GetBytes('RIFF')); $bw.Write([uint32]$riffSize); $bw.Write([System.Text.Encoding]::ASCII.GetBytes('AVI '))
+        $bw.Write([System.Text.Encoding]::ASCII.GetBytes('LIST')); $bw.Write([uint32]$hdrlData.Length); $bw.Write($hdrlData)
+        $bw.Write([System.Text.Encoding]::ASCII.GetBytes('LIST')); $bw.Write([uint32]$moviData.Length); $bw.Write($moviData)
+        [System.IO.File]::WriteAllBytes($path, $ms.ToArray())
+    }
+
+    $kindsBlack = New-Object string[] 20
+    for ($i = 0; $i -lt 20; $i++) { $kindsBlack[$i] = if ($i -lt 5) { 'black_wm' } else { 'scene' } }
+    $aviBadBlack = Join-Path $tmpMedia 'bad_black_wm.avi'
+    New-MultiSceneAvi $aviBadBlack $kindsBlack
+    $bmpBadBlack = [mpvnet.Remote.RemoteThumbnailService]::TryExtractWithHeadlessMpv($aviBadBlack, $false, 64)
+    Assert ($null -ne $bmpBadBlack -and $bmpBadBlack.IsFrozen) 'HeadlessMpv extracts bitmap for bad_black_wm.avi'
+    if ($null -ne $bmpBadBlack) {
+        $pxBuf = New-Object byte[] ($bmpBadBlack.PixelWidth * 4 * $bmpBadBlack.PixelHeight)
+        $bmpBadBlack.CopyPixels($pxBuf, $bmpBadBlack.PixelWidth * 4, 0)
+        $resQ = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality($pxBuf, $bmpBadBlack.PixelWidth, $bmpBadBlack.PixelHeight, $bmpBadBlack.PixelWidth * 4)
+        Assert (-not $resQ.IsBadFrame) "bad_black_wm.avi skips 10% watermarked black frame (mean=$($resQ.MeanLuma.ToString('F1')) std=$($resQ.StdLuma.ToString('F1')))"
+    }
+
+    $kindsWhite = New-Object string[] 20
+    for ($i = 0; $i -lt 20; $i++) { $kindsWhite[$i] = if ($i -lt 9) { 'white' } else { 'scene' } }
+    $aviBadWhite = Join-Path $tmpMedia 'bad_white.avi'
+    New-MultiSceneAvi $aviBadWhite $kindsWhite
+    $bmpBadWhite = [mpvnet.Remote.RemoteThumbnailService]::TryExtractWithHeadlessMpv($aviBadWhite, $false, 64)
+    Assert ($null -ne $bmpBadWhite -and $bmpBadWhite.IsFrozen) 'HeadlessMpv extracts bitmap for bad_white.avi'
+    if ($null -ne $bmpBadWhite) {
+        $pxBuf = New-Object byte[] ($bmpBadWhite.PixelWidth * 4 * $bmpBadWhite.PixelHeight)
+        $bmpBadWhite.CopyPixels($pxBuf, $bmpBadWhite.PixelWidth * 4, 0)
+        $resQ = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality($pxBuf, $bmpBadWhite.PixelWidth, $bmpBadWhite.PixelHeight, $bmpBadWhite.PixelWidth * 4)
+        Assert (-not $resQ.IsBadFrame) "bad_white.avi skips 10% & 25% washed-out white frames to 45% scene (mean=$($resQ.MeanLuma.ToString('F1')) std=$($resQ.StdLuma.ToString('F1')))"
+    }
+
+    # 6d2) Reused HeadlessMpvWorker lean options & zero stale-frame bleed across files
+    $workerType = $asm.GetType('mpvnet.Remote.RemoteThumbnailService+HeadlessMpvWorker')
+    $flagsInst = [System.Reflection.BindingFlags]'NonPublic,Instance'
+    $flagsStatic = [System.Reflection.BindingFlags]'NonPublic,Static'
+    $worker = [Activator]::CreateInstance($workerType, $true)
+    try {
+        Assert ($worker.EnsureInitialized()) 'Reused HeadlessMpvWorker initializes cleanly'
+        $mpvHandle = $workerType.GetField('_mpv', $flagsInst).GetValue($worker)
+        $getStrProp = $workerType.GetMethod('GetStringProp', $flagsStatic)
+        Assert ($getStrProp.Invoke($null, @($mpvHandle, 'vd-lavc-threads')) -eq '1') 'HeadlessMpvWorker sets vd-lavc-threads=1'
+        Assert ($getStrProp.Invoke($null, @($mpvHandle, 'cache')) -eq 'no') 'HeadlessMpvWorker sets cache=no'
+        Assert ($getStrProp.Invoke($null, @($mpvHandle, 'load-stats-overlay')) -eq 'no') 'HeadlessMpvWorker sets load-stats-overlay=no'
+        Assert ($getStrProp.Invoke($null, @($mpvHandle, 'load-console')) -eq 'no') 'HeadlessMpvWorker sets load-console=no'
+
+        $timeoutSpan = [TimeSpan]::FromSeconds(25)
+        $noneCt = [System.Threading.CancellationToken]::None
+
+        $rb1 = $worker.ExtractFrame($png1, $false, 64, $timeoutSpan, $noneCt)
+        Assert ($null -ne $rb1 -and $rb1.IsFrozen) 'Reused worker extracts p1.png'
+        $rb1.CopyPixels([System.Windows.Int32Rect]::new(8, 8, 1, 1), $pb, 4, 0)
+        Assert ($pb[2] -gt 180 -and $pb[1] -lt 70 -and $pb[0] -lt 70) "Reused worker p1.png is red (got R=$($pb[2]) G=$($pb[1]) B=$($pb[0]))"
+        Assert ($worker.ResetAfterFile(1500)) 'Reused worker ResetAfterFile succeeds after p1.png'
+
+        $rb2 = $worker.ExtractFrame($png2, $false, 64, $timeoutSpan, $noneCt)
+        Assert ($null -ne $rb2 -and $rb2.IsFrozen) 'Reused worker extracts p2.png'
+        $rb2.CopyPixels([System.Windows.Int32Rect]::new(8, 8, 1, 1), $pb, 4, 0)
+        Assert ($pb[1] -gt 180 -and $pb[2] -lt 70 -and $pb[0] -lt 70) "Reused worker p2.png is green (got R=$($pb[2]) G=$($pb[1]) B=$($pb[0]))"
+        Assert ($worker.ResetAfterFile(1500)) 'Reused worker ResetAfterFile succeeds after p2.png'
+
+        $rv1 = $worker.ExtractFrame($avi1, $false, 64, $timeoutSpan, $noneCt)
+        Assert ($null -ne $rv1 -and $rv1.IsFrozen) 'Reused worker extracts v1.avi'
+        $rv1.CopyPixels([System.Windows.Int32Rect]::new(8, 8, 1, 1), $pb, 4, 0)
+        Assert ($pb[1] -gt 180 -and $pb[2] -lt 40 -and $pb[0] -lt 40) "Reused worker v1.avi is green (got R=$($pb[2]) G=$($pb[1]) B=$($pb[0]))"
+        Assert ($worker.ResetAfterFile(1500)) 'Reused worker ResetAfterFile succeeds after v1.avi'
+
+        $rv2 = $worker.ExtractFrame($avi2, $false, 64, $timeoutSpan, $noneCt)
+        Assert ($null -ne $rv2 -and $rv2.IsFrozen) 'Reused worker extracts v2.avi'
+        $rv2.CopyPixels([System.Windows.Int32Rect]::new(8, 8, 1, 1), $pb, 4, 0)
+        Assert ($pb[0] -gt 180 -and $pb[2] -lt 40 -and $pb[1] -lt 40) "Reused worker v2.avi is blue without bleed (got R=$($pb[2]) G=$($pb[1]) B=$($pb[0]))"
+        Assert ($worker.ResetAfterFile(1500)) 'Reused worker ResetAfterFile succeeds after v2.avi'
+
+        $rBad = $worker.ExtractFrame($aviBadBlack, $false, 64, $timeoutSpan, $noneCt)
+        Assert ($null -ne $rBad -and $rBad.IsFrozen) 'Reused worker extracts bad_black_wm.avi'
+        if ($null -ne $rBad) {
+            $rpx = New-Object byte[] ($rBad.PixelWidth * 4 * $rBad.PixelHeight)
+            $rBad.CopyPixels($rpx, $rBad.PixelWidth * 4, 0)
+            $rq = [mpvnet.Remote.RemoteThumbnailService]::EvaluateFrameQuality($rpx, $rBad.PixelWidth, $rBad.PixelHeight, $rBad.PixelWidth * 4)
+            Assert (-not $rq.IsBadFrame) "Reused worker bad_black_wm.avi skips bad frame (mean=$($rq.MeanLuma.ToString('F1')) std=$($rq.StdLuma.ToString('F1')))"
+        }
+        Assert ($worker.ResetAfterFile(1500)) 'Reused worker ResetAfterFile succeeds after bad_black_wm.avi'
+    }
+    finally {
+        $worker.Dispose()
+    }
 }
 finally {
     $env:PATH = $oldPath
     if (Test-Path $tmpMedia) { Remove-Item -Recurse -Force $tmpMedia -ErrorAction SilentlyContinue }
 }
+
+# 6d3) DecodeImageBytes LOH detachment check (must NOT pin raw multi-MB PNG bytes)
+$largePngBytes = & {
+    $sz = 1024
+    $stride = $sz * 4
+    $buf = New-Object byte[] ($stride * $sz)
+    $rng = New-Object System.Random(42)
+    $rng.NextBytes($buf)
+    for ($i = 3; $i -lt $buf.Length; $i += 4) { $buf[$i] = 255 }
+    $bs = [System.Windows.Media.Imaging.BitmapSource]::Create($sz, $sz, 96, 96, [System.Windows.Media.PixelFormats]::Bgra32, $null, $buf, $stride)
+    $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+    $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bs))
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        $enc.Save($ms)
+        return ,$ms.ToArray()
+    }
+    finally { $ms.Dispose() }
+}
+Assert ($largePngBytes.Length -gt 1024 * 1024) "Generated incompressible test PNG > 1 MB (got $([math]::Round($largePngBytes.Length / 1MB, 2)) MB)"
+[GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect()
+$gcBefore = [GC]::GetTotalMemory($true)
+$decodedList = New-Object 'System.Collections.Generic.List[object]'
+for ($i = 0; $i -lt 15; $i++) {
+    $dec = [mpvnet.Remote.RemoteThumbnailService]::DecodeImageBytes($largePngBytes, 256)
+    Assert ($null -ne $dec -and $dec.IsFrozen) "DecodeImageBytes #$i returns frozen bitmap"
+    $decodedList.Add($dec)
+}
+$largePngBytes = $null
+[GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect()
+$gcAfter = [GC]::GetTotalMemory($true)
+$deltaMB = [math]::Round(($gcAfter - $gcBefore) / 1MB, 2)
+Assert ($deltaMB -lt 12.0) "DecodeImageBytes detaches raw PNG bytes from LOH (retained delta=${deltaMB} MB for 15 decodes)"
+$decodedList.Clear()
+
+# 6d4) LocalStreamProxy thumbnail entry cleanup (UnregisterThumbnailUrl & CancelThumbnailStreams)
+$proxyType = $asm.GetType('mpvnet.Remote.LocalStreamProxy')
+$testProxy = [Activator]::CreateInstance($proxyType, @($null))
+try {
+    $proxySrc = New-Object mpvnet.Remote.RemoteSource
+    $proxySrc.Id = 'cleanup-src'
+    $proxySrc.Protocol = [mpvnet.Remote.RemoteProtocol]::WebDav
+    $proxySrc.Host = '127.0.0.1'
+    $proxySrc.Port = 8080
+
+    $playUrl = $testProxy.Register($proxySrc, '/play.mp4', 'play.mp4', 1000, $false)
+    $tUrls = @()
+    for ($i = 1; $i -le 5; $i++) {
+        $tUrls += $testProxy.Register($proxySrc, "/t$i.mp4", "t$i.mp4", 1000, $true)
+    }
+
+    $entriesField = $proxyType.GetField('_entriesById', [System.Reflection.BindingFlags]'NonPublic,Instance')
+    $idMapField = $proxyType.GetField('_idByKey', [System.Reflection.BindingFlags]'NonPublic,Instance')
+
+    $testProxy.UnregisterThumbnailUrl($tUrls[0])
+    $testProxy.UnregisterThumbnailUrl($tUrls[1])
+    $testProxy.UnregisterThumbnailUrl($tUrls[2])
+    $cEntries = $entriesField.GetValue($testProxy).Count
+    $cIds = $idMapField.GetValue($testProxy).Count
+    Assert ($cEntries -eq 3 -and $cIds -eq 3) "UnregisterThumbnailUrl removes 3 thumbnail entries (entries=$cEntries, idMap=$cIds)"
+
+    $testProxy.CancelThumbnailStreams()
+    $cEntries2 = $entriesField.GetValue($testProxy).Count
+    $cIds2 = $idMapField.GetValue($testProxy).Count
+    Assert ($cEntries2 -eq 1 -and $cIds2 -eq 1) "CancelThumbnailStreams removes remaining thumbnails and keeps playback entry (entries=$cEntries2, idMap=$cIds2)"
+    Assert ($testProxy.IsProxyUrl($playUrl)) 'Playback proxy URL remains valid after CancelThumbnailStreams'
+}
+finally {
+    $testProxy.Dispose()
+}
+
+# 6e) Full-directory prefetch priority ordering (Tier 0 visible -> Tier 1 buffer -> Tier 2 below -> Tier 2 above)
+function Get-PriorityTuple([int]$idx) {
+    $tier = 0; $ord = 0
+    [mpvnet.Remote.RemoteThumbnailService]::ComputePrefetchPriority($idx, 10, 19, 5, 24, 50, [ref]$tier, [ref]$ord)
+    return [pscustomobject]@{ Idx = $idx; Tier = $tier; Ord = $ord }
+}
+$p10 = Get-PriorityTuple 10; $p15 = Get-PriorityTuple 15; $p19 = Get-PriorityTuple 19
+$p5  = Get-PriorityTuple 5;  $p20 = Get-PriorityTuple 20; $p24 = Get-PriorityTuple 24
+$p25 = Get-PriorityTuple 25; $p30 = Get-PriorityTuple 30; $p49 = Get-PriorityTuple 49
+$p4  = Get-PriorityTuple 4;  $p0  = Get-PriorityTuple 0
+Assert ($p10.Tier -eq 0 -and $p15.Tier -eq 0 -and $p19.Tier -eq 0 -and $p10.Ord -lt $p15.Ord -and $p15.Ord -lt $p19.Ord) 'Prefetch priority Tier 0 orders visible items ascending'
+Assert ($p5.Tier -eq 1 -and $p20.Tier -eq 1 -and $p24.Tier -eq 1 -and $p5.Ord -lt $p20.Ord -and $p20.Ord -lt $p24.Ord) 'Prefetch priority Tier 1 orders buffer items ascending'
+Assert ($p25.Tier -eq 2 -and $p30.Tier -eq 2 -and $p49.Tier -eq 2 -and $p25.Ord -lt $p30.Ord -and $p30.Ord -lt $p49.Ord) 'Prefetch priority Tier 2 orders below-viewport items nearest-first downward'
+Assert ($p4.Tier -eq 2 -and $p0.Tier -eq 2 -and $p49.Ord -lt $p4.Ord -and $p4.Ord -lt $p0.Ord) 'Prefetch priority Tier 2 orders above-viewport items nearest-first upward after below items'
 
 # 7) RemoteFileItem notification properties
 $propNames = New-Object 'System.Collections.Generic.List[string]'

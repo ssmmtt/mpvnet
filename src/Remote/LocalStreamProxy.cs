@@ -22,6 +22,7 @@ namespace mpvnet.Remote
         sealed class ProxyEntry
         {
             public string Id;
+            public string LookupKey;
             public RemoteSource Source;
             public string RemotePath;
             public string FileName;
@@ -140,6 +141,7 @@ namespace mpvnet.Remote
             _entriesById[id] = new ProxyEntry
             {
                 Id = id,
+                LookupKey = lookupKey,
                 Source = source.Clone(),
                 RemotePath = normPath,
                 FileName = safeName,
@@ -166,10 +168,35 @@ namespace mpvnet.Remote
                 try { oldCts.Dispose(); } catch { }
             }
 
-            foreach (ProxyEntry entry in _entriesById.Values)
+            foreach (KeyValuePair<string, ProxyEntry> kv in _entriesById.ToArray())
             {
-                if (entry.IsThumbnail)
-                    entry.ResetEntryCts(recreate: !_disposed);
+                ProxyEntry entry = kv.Value;
+                if (entry != null && entry.IsThumbnail)
+                    RemoveThumbnailEntry(entry);
+            }
+        }
+
+        public void UnregisterThumbnailUrl(string url)
+        {
+            if (!TryGetThumbnailEntry(url, out ProxyEntry entry))
+                return;
+
+            RemoveThumbnailEntry(entry);
+        }
+
+        void RemoveThumbnailEntry(ProxyEntry entry)
+        {
+            if (entry == null || !entry.IsThumbnail)
+                return;
+
+            entry.ResetEntryCts(recreate: false);
+            _entriesById.TryRemove(entry.Id, out _);
+
+            if (!string.IsNullOrEmpty(entry.LookupKey) &&
+                _idByKey.TryGetValue(entry.LookupKey, out string mappedId) &&
+                string.Equals(mappedId, entry.Id, StringComparison.Ordinal))
+            {
+                _idByKey.TryRemove(entry.LookupKey, out _);
             }
         }
 

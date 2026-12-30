@@ -35,12 +35,27 @@ namespace mpvnet.Remote
             public int FileCount;
             public long TotalBytes;
         }
+
+        public struct FrameQuality
+        {
+            public double MeanLuma;
+            public double StdLuma;
+            public int DynamicRange;
+            public double DarkRatio;
+            public double BrightRatio;
+            public double MeanChroma;
+            public double Score;
+            public bool IsBadFrame;
+        }
+
         const int JpegQuality = 82;
         const int LightConcurrency = 4;
         const int MpvConcurrencySmb = 2;    // SMB LAN
         const int MpvConcurrencyRemote = 1; // WebDAV / FTP / SFTP (avoid WAN throttling & playback stutter)
-        const int HeadlessTimeoutSeconds = 20;
+        const int HeadlessTimeoutSeconds = 25;
         const int HeadlessFirstAttemptSeconds = 12;
+        const int HeadlessSeekAttemptSeconds = 6;
+        static readonly string[] FallbackSeekPercents = { "25", "45", "65" };
 
         sealed class LruMemoryCache
         {
@@ -139,14 +154,19 @@ namespace mpvnet.Remote
             public RemoteFileItem Item;
             public RemoteFileItem SidecarCover;
             public string CacheKey;
-            public bool IsVisible;
+            public int PriorityTier;
+            public int DistanceOrder;
+            public bool BindUiOnComplete;
         }
 
         sealed class HeadlessMpvWorker : IDisposable
         {
             IntPtr _mpv;
             IntPtr _renderCtx;
+            byte[] _renderBuffer;
             bool _disposed;
+
+            public bool IsFaulted { get; private set; }
 
             public bool EnsureInitialized()
             {
@@ -172,6 +192,12 @@ namespace mpvnet.Remote
                     SetOption(handle, "ao", "null");
                     SetOption(handle, "config", "no");
                     SetOption(handle, "load-scripts", "no");
+                    SetOption(handle, "load-stats-overlay", "no");
+                    SetOption(handle, "load-console", "no");
+                    SetOption(handle, "load-select", "no");
+                    SetOption(handle, "load-auto-profiles", "no");
+                    SetOption(handle, "load-commands", "no");
+                    SetOption(handle, "load-positioning", "no");
                     SetOption(handle, "osc", "no");
                     SetOption(handle, "osd-level", "0");
                     SetOption(handle, "ytdl", "no");
@@ -183,8 +209,11 @@ namespace mpvnet.Remote
                     SetOption(handle, "keep-open", "yes");
                     SetOption(handle, "idle", "yes");
                     SetOption(handle, "hr-seek", "no");
-                    SetOption(handle, "demuxer-max-bytes", "16MiB");
-                    SetOption(handle, "demuxer-max-back-bytes", "1MiB");
+                    SetOption(handle, "vd-lavc-threads", "1");
+                    SetOption(handle, "cache", "no");
+                    SetOption(handle, "demuxer-max-bytes", "2MiB");
+                    SetOption(handle, "demuxer-max-back-bytes", "256KiB");
+                    SetOption(handle, "demuxer-readahead-secs", "0.5");
                     SetOption(handle, "network-timeout", "15");
                     SetOption(handle, "stream-lavf-o", "reconnect=0");
                     SetOption(handle, "audio-display", "embedded-first");
@@ -194,7 +223,7 @@ namespace mpvnet.Remote
                     mpv_error initErr = mpv_initialize(handle);
                     if (initErr < 0)
                     {
-                        mpv_destroy(handle);
+                        mpv_terminate_destroy(handle);
                         return false;
                     }
 
@@ -218,12 +247,13 @@ namespace mpvnet.Remote
                     mpv_error createErr = mpv_render_context_create(out ctx, handle, createParams);
                     if (createErr < 0 || ctx == IntPtr.Zero)
                     {
-                        mpv_destroy(handle);
+                        mpv_terminate_destroy(handle);
                         return false;
                     }
 
                     _mpv = handle;
                     _renderCtx = ctx;
+                    IsFaulted = false;
                     return true;
                 }
                 catch
@@ -234,7 +264,7 @@ namespace mpvnet.Remote
                     }
                     if (handle != IntPtr.Zero)
                     {
-                        try { mpv_destroy(handle); } catch { }
+                        try { mpv_terminate_destroy(handle); } catch { }
                     }
                     return false;
                 }
@@ -248,6 +278,7 @@ namespace mpvnet.Remote
             struct ExtractOutcome
             {
                 public BitmapSource Bitmap;
+                public FrameQuality Quality;
                 public bool DefinitiveNoThumb;
                 public bool CanRetryFallback;
             }
@@ -280,13 +311,62 @@ namespace mpvnet.Remote
                     return audioOut.Bitmap;
                 }
 
+                Stopwatch totalSw = Stopwatch.StartNew();
                 TimeSpan firstTimeout = timeout.TotalSeconds > HeadlessFirstAttemptSeconds
                     ? TimeSpan.FromSeconds(HeadlessFirstAttemptSeconds)
                     : timeout;
 
                 ExtractOutcome first = ExtractSingleAttempt(targetUrl, "start=10%", false, maxSize, firstTimeout, ct);
-                if (first.Bitmap != null || ct.IsCancellationRequested)
+                if (ct.IsCancellationRequested)
                     return first.Bitmap;
+
+                if (first.Bitmap != null)
+                {
+                    if (!first.Quality.IsBadFrame)
+                        return first.Bitmap;
+
+                    // Re-use the already open handle & container index to seek past dark/white/flat frames.
+                    double duration = GetDoubleProp(_mpv, "duration");
+                    bool seekable = GetFlagProp(_mpv, "seekable");
+                    if (!seekable || duration <= 2.0)
+                        return first.Bitmap;
+
+                    BitmapSource bestBmp = first.Bitmap;
+                    double bestScore = first.Quality.Score;
+
+                    foreach (string pct in FallbackSeekPercents)
+                    {
+                        if (ct.IsCancellationRequested)
+                            break;
+
+                        TimeSpan remaining = timeout - totalSw.Elapsed;
+                        if (remaining.TotalMilliseconds < 1500)
+                            break;
+
+                        TimeSpan perSeek = remaining.TotalSeconds > HeadlessSeekAttemptSeconds
+                            ? TimeSpan.FromSeconds(HeadlessSeekAttemptSeconds)
+                            : remaining;
+
+                        FrameQuality candQuality;
+                        bool endReached;
+                        BitmapSource candBmp = SeekAndRenderCandidate(pct, maxSize, perSeek, ct, out candQuality, out endReached);
+                        if (candBmp != null)
+                        {
+                            if (candQuality.Score > bestScore)
+                            {
+                                bestBmp = candBmp;
+                                bestScore = candQuality.Score;
+                            }
+                            if (!candQuality.IsBadFrame)
+                                return candBmp;
+                        }
+
+                        if (endReached)
+                            break;
+                    }
+
+                    return bestBmp;
+                }
 
                 if (!first.CanRetryFallback)
                 {
@@ -308,6 +388,184 @@ namespace mpvnet.Remote
                 return null;
             }
 
+            public bool ResetAfterFile(int timeoutMs = 1500)
+            {
+                if (_disposed || IsFaulted || _mpv == IntPtr.Zero || _renderCtx == IntPtr.Zero)
+                    return false;
+
+                try
+                {
+                    if (!DrainPendingEvents())
+                    {
+                        IsFaulted = true;
+                        return false;
+                    }
+
+                    if (GetFlagProp(_mpv, "idle-active"))
+                    {
+                        mpv_render_context_update(_renderCtx);
+                        return true;
+                    }
+
+                    if (RunCommand(_mpv, "stop") < 0)
+                    {
+                        IsFaulted = true;
+                        return false;
+                    }
+
+                    Stopwatch sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < timeoutMs)
+                    {
+                        IntPtr evtPtr = mpv_wait_event(_mpv, 0.05);
+                        if (evtPtr == IntPtr.Zero)
+                            continue;
+
+                        mpv_event evt = Marshal.PtrToStructure<mpv_event>(evtPtr);
+                        if (evt.event_id == mpv_event_id.MPV_EVENT_SHUTDOWN)
+                        {
+                            IsFaulted = true;
+                            return false;
+                        }
+
+                        if (evt.event_id == mpv_event_id.MPV_EVENT_END_FILE)
+                        {
+                            if (!DrainPendingEvents())
+                            {
+                                IsFaulted = true;
+                                return false;
+                            }
+                            mpv_render_context_update(_renderCtx);
+                            return true;
+                        }
+                    }
+
+                    IsFaulted = true;
+                    return false;
+                }
+                catch
+                {
+                    IsFaulted = true;
+                    return false;
+                }
+            }
+
+            bool DrainPendingEvents()
+            {
+                if (_mpv == IntPtr.Zero)
+                    return false;
+
+                while (true)
+                {
+                    IntPtr evtPtr = mpv_wait_event(_mpv, 0);
+                    if (evtPtr == IntPtr.Zero)
+                        break;
+
+                    mpv_event evt = Marshal.PtrToStructure<mpv_event>(evtPtr);
+                    if (evt.event_id == mpv_event_id.MPV_EVENT_NONE)
+                        break;
+
+                    if (evt.event_id == mpv_event_id.MPV_EVENT_SHUTDOWN)
+                        return false;
+                }
+
+                return true;
+            }
+
+            BitmapSource SeekAndRenderCandidate(
+                string percentStr,
+                int maxSize,
+                TimeSpan seekTimeout,
+                CancellationToken ct,
+                out FrameQuality quality,
+                out bool endReached)
+            {
+                quality = new FrameQuality { IsBadFrame = true, Score = -1000.0 };
+                endReached = false;
+
+                if (_mpv == IntPtr.Zero || _renderCtx == IntPtr.Zero || ct.IsCancellationRequested)
+                    return null;
+
+                if (!DrainPendingEvents())
+                {
+                    IsFaulted = true;
+                    endReached = true;
+                    return null;
+                }
+
+                Stopwatch sw = Stopwatch.StartNew();
+                mpv_error cmdErr = RunCommand(_mpv, "seek", percentStr, "absolute-percent+keyframes");
+                if (cmdErr < 0)
+                {
+                    IsFaulted = true;
+                    endReached = true;
+                    return null;
+                }
+
+                bool playbackRestarted = false;
+                long playbackRestartedAtMs = -1;
+                int srcW = 0;
+                int srcH = 0;
+                bool hasUpdateFrame = false;
+
+                while (sw.Elapsed < seekTimeout)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        IsFaulted = true;
+                        return null;
+                    }
+
+                    IntPtr evtPtr = mpv_wait_event(_mpv, 0.05);
+                    if (evtPtr != IntPtr.Zero)
+                    {
+                        mpv_event evt = Marshal.PtrToStructure<mpv_event>(evtPtr);
+                        if (evt.event_id == mpv_event_id.MPV_EVENT_SHUTDOWN)
+                        {
+                            IsFaulted = true;
+                            endReached = true;
+                            return null;
+                        }
+
+                        if (evt.event_id == mpv_event_id.MPV_EVENT_END_FILE)
+                        {
+                            endReached = true;
+                            return null;
+                        }
+
+                        if (evt.event_id == mpv_event_id.MPV_EVENT_VIDEO_RECONFIG)
+                        {
+                            QueryVideoDimensions(_mpv, out srcW, out srcH);
+                        }
+                        else if (evt.event_id == mpv_event_id.MPV_EVENT_PLAYBACK_RESTART)
+                        {
+                            playbackRestarted = true;
+                            playbackRestartedAtMs = sw.ElapsedMilliseconds;
+                            QueryVideoDimensions(_mpv, out srcW, out srcH);
+                        }
+                    }
+
+                    if (playbackRestarted)
+                    {
+                        if (srcW <= 0 || srcH <= 0)
+                            QueryVideoDimensions(_mpv, out srcW, out srcH);
+
+                        ulong flags = mpv_render_context_update(_renderCtx);
+                        if ((flags & MPV_RENDER_UPDATE_FRAME) != 0)
+                            hasUpdateFrame = true;
+
+                        if (srcW > 0 && srcH > 0 &&
+                            (hasUpdateFrame || (playbackRestartedAtMs >= 0 && sw.ElapsedMilliseconds - playbackRestartedAtMs >= 150)))
+                        {
+                            return RenderToBitmap(srcW, srcH, maxSize, out quality);
+                        }
+                    }
+                }
+
+                IsFaulted = true;
+                endReached = true;
+                return null;
+            }
+
             ExtractOutcome ExtractSingleAttempt(
                 string targetUrl,
                 string options,
@@ -321,9 +579,21 @@ namespace mpvnet.Remote
 
                 try
                 {
+                    if (!DrainPendingEvents())
+                    {
+                        IsFaulted = true;
+                        return outcome;
+                    }
+
+                    // Clear any stale frame-update flag before loading a new stream.
+                    mpv_render_context_update(_renderCtx);
+
                     mpv_error cmdErr = RunCommand(_mpv, "loadfile", targetUrl, "replace", "-1", options);
                     if (cmdErr < 0)
+                    {
+                        IsFaulted = true;
                         return outcome;
+                    }
 
                     bool fileStarted = false;
                     bool fileLoaded = false;
@@ -337,14 +607,20 @@ namespace mpvnet.Remote
                     while (sw.Elapsed < timeout)
                     {
                         if (ct.IsCancellationRequested)
+                        {
+                            IsFaulted = true;
                             return outcome;
+                        }
 
                         IntPtr evtPtr = mpv_wait_event(_mpv, 0.05);
                         if (evtPtr != IntPtr.Zero)
                         {
                             mpv_event evt = Marshal.PtrToStructure<mpv_event>(evtPtr);
                             if (evt.event_id == mpv_event_id.MPV_EVENT_SHUTDOWN)
+                            {
+                                IsFaulted = true;
                                 return outcome;
+                            }
 
                             if (evt.event_id == mpv_event_id.MPV_EVENT_START_FILE)
                             {
@@ -411,7 +687,9 @@ namespace mpvnet.Remote
                             if (srcW > 0 && srcH > 0 &&
                                 (hasUpdateFrame || (playbackRestartedAtMs >= 0 && sw.ElapsedMilliseconds - playbackRestartedAtMs >= 150)))
                             {
-                                outcome.Bitmap = RenderToBitmap(srcW, srcH, maxSize);
+                                FrameQuality q;
+                                outcome.Bitmap = RenderToBitmap(srcW, srcH, maxSize, out q);
+                                outcome.Quality = q;
                                 return outcome;
                             }
                         }
@@ -424,24 +702,34 @@ namespace mpvnet.Remote
                         }
                     }
 
+                    IsFaulted = true;
                     outcome.CanRetryFallback = !isAudio;
                     return outcome;
                 }
                 catch
                 {
+                    IsFaulted = true;
                     return outcome;
                 }
             }
 
-            BitmapSource RenderToBitmap(int srcW, int srcH, int maxSize)
+            byte[] EnsureRenderBuffer(int requiredBytes)
             {
+                if (_renderBuffer == null || _renderBuffer.Length < requiredBytes)
+                    _renderBuffer = new byte[requiredBytes];
+                return _renderBuffer;
+            }
+
+            BitmapSource RenderToBitmap(int srcW, int srcH, int maxSize, out FrameQuality quality)
+            {
+                quality = new FrameQuality { IsBadFrame = true, Score = -1000.0 };
                 int targetW;
                 int targetH;
                 ComputeFitSize(srcW, srcH, maxSize, out targetW, out targetH);
 
                 // 64-byte aligned stride for libmpv SW SIMD renderer.
                 int stride = (targetW * 4 + 63) & ~63;
-                byte[] pixels = new byte[stride * targetH];
+                byte[] pixels = EnsureRenderBuffer(stride * targetH);
                 int[] sizeBox = { targetW, targetH };
                 byte[] formatBytes = Encoding.UTF8.GetBytes("bgr0\0");
                 // CRITICAL ABI: MPV_RENDER_PARAM_SW_STRIDE expects size_t* (pointer to stride), not raw integer.
@@ -500,6 +788,8 @@ namespace mpvnet.Remote
                     if (sizePin.IsAllocated) sizePin.Free();
                 }
 
+                quality = EvaluateFrameQuality(pixels, targetW, targetH, stride);
+
                 BitmapSource bmp = BitmapSource.Create(
                     targetW,
                     targetH,
@@ -538,6 +828,22 @@ namespace mpvnet.Remote
                 if (mpv_get_property(handle, GetUtf8Bytes(name), mpv_format.MPV_FORMAT_INT64, out val) == mpv_error.MPV_ERROR_SUCCESS)
                     return (int)Math.Max(0, Math.Min(int.MaxValue, val));
                 return 0;
+            }
+
+            static double GetDoubleProp(IntPtr handle, string name)
+            {
+                double val;
+                if (mpv_get_property(handle, GetUtf8Bytes(name), mpv_format.MPV_FORMAT_DOUBLE, out val) == mpv_error.MPV_ERROR_SUCCESS)
+                    return val;
+                return 0.0;
+            }
+
+            static bool GetFlagProp(IntPtr handle, string name)
+            {
+                int val;
+                if (mpv_get_property(handle, GetUtf8Bytes(name), mpv_format.MPV_FORMAT_FLAG, out val) == mpv_error.MPV_ERROR_SUCCESS)
+                    return val != 0;
+                return false;
             }
 
             static string GetStringProp(IntPtr handle, string name)
@@ -592,9 +898,11 @@ namespace mpvnet.Remote
 
                 if (_mpv != IntPtr.Zero)
                 {
-                    try { mpv_destroy(_mpv); } catch { }
+                    try { mpv_terminate_destroy(_mpv); } catch { }
                     _mpv = IntPtr.Zero;
                 }
+
+                _renderBuffer = null;
             }
 
             public void Dispose()
@@ -607,12 +915,17 @@ namespace mpvnet.Remote
             }
         }
 
+        const int WorkerPoolIdleDisposeMs = 10000;
+
         readonly Dispatcher _dispatcher;
         readonly LruMemoryCache _memoryCache = new LruMemoryCache(MemoryCacheCapacity);
         readonly ConcurrentDictionary<string, byte> _negativeCache = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
         readonly SemaphoreSlim _lightGate = new SemaphoreSlim(LightConcurrency, LightConcurrency);
         readonly SemaphoreSlim _mpvFastGate = new SemaphoreSlim(MpvConcurrencySmb, MpvConcurrencySmb);
         readonly SemaphoreSlim _mpvSlowGate = new SemaphoreSlim(MpvConcurrencyRemote, MpvConcurrencyRemote);
+        readonly object _workerPoolLock = new object();
+        readonly Stack<HeadlessMpvWorker> _workerPool = new Stack<HeadlessMpvWorker>();
+        Timer _workerIdleTimer;
         readonly object _queueLock = new object();
         readonly object _pruneLock = new object();
 
@@ -621,6 +934,10 @@ namespace mpvnet.Remote
         HashSet<string> _inFlightKeys = new HashSet<string>(StringComparer.Ordinal);
         HashSet<string> _heavyInFlightKeys = new HashSet<string>(StringComparer.Ordinal);
         HashSet<string> _sessionFailedKeys = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> _prefetchedKeys = new HashSet<string>(StringComparer.Ordinal);
+        int _lastBufferStart;
+        int _lastBufferEnd;
+        int _lastMediaCount;
         CancellationTokenSource _sessionCts;
         long _generation;
         RemoteSource _activeSource;
@@ -728,6 +1045,168 @@ namespace mpvnet.Remote
             }
         }
 
+        public static FrameQuality EvaluateFrameQuality(byte[] bgraPixels, int width, int height, int stride)
+        {
+            if (bgraPixels == null || bgraPixels.Length == 0 || width <= 0 || height <= 0 || stride < width * 4)
+                return new FrameQuality { IsBadFrame = true, Score = -1000.0 };
+
+            // Crop outer 15% on each side so corner watermarks and letterbox bars do not skew detection.
+            int x0 = 0;
+            int x1 = width;
+            int y0 = 0;
+            int y1 = height;
+            if (width >= 20 && height >= 20)
+            {
+                int mx = (int)(width * 0.15);
+                int my = (int)(height * 0.15);
+                if (width - mx * 2 > 0 && height - my * 2 > 0)
+                {
+                    x0 = mx;
+                    x1 = width - mx;
+                    y0 = my;
+                    y1 = height - my;
+                }
+            }
+
+            int[] hist = new int[256];
+            long count = 0;
+            long darkCount = 0;
+            long brightCount = 0;
+            double sumY = 0.0;
+            double sumY2 = 0.0;
+            double sumChroma = 0.0;
+
+            for (int y = y0; y < y1; y++)
+            {
+                int rowOffset = y * stride;
+                for (int x = x0; x < x1; x++)
+                {
+                    int idx = rowOffset + x * 4;
+                    if (idx + 2 >= bgraPixels.Length)
+                        break;
+
+                    int b = bgraPixels[idx];
+                    int g = bgraPixels[idx + 1];
+                    int r = bgraPixels[idx + 2];
+
+                    int luma = (299 * r + 587 * g + 114 * b) / 1000;
+                    if (luma < 0) luma = 0;
+                    else if (luma > 255) luma = 255;
+
+                    hist[luma]++;
+                    sumY += luma;
+                    sumY2 += luma * luma;
+                    if (luma < 20) darkCount++;
+                    if (luma > 235) brightCount++;
+
+                    int maxC = r >= g ? (r >= b ? r : b) : (g >= b ? g : b);
+                    int minC = r <= g ? (r <= b ? r : b) : (g <= b ? g : b);
+                    sumChroma += (maxC - minC);
+                    count++;
+                }
+            }
+
+            if (count <= 0)
+                return new FrameQuality { IsBadFrame = true, Score = -1000.0 };
+
+            double p05Target = count * 0.05;
+            double p95Target = count * 0.95;
+            long cum = 0;
+            int p05 = -1;
+            int p95 = 255;
+            for (int v = 0; v < 256; v++)
+            {
+                cum += hist[v];
+                if (p05 < 0 && cum >= p05Target)
+                    p05 = v;
+                if (cum >= p95Target)
+                {
+                    p95 = v;
+                    break;
+                }
+            }
+            if (p05 < 0) p05 = 0;
+
+            int dynamicRange = Math.Max(0, p95 - p05);
+            double meanLuma = sumY / count;
+            double variance = Math.Max(0.0, (sumY2 / count) - (meanLuma * meanLuma));
+            double stdLuma = Math.Sqrt(variance);
+            double darkRatio = (double)darkCount / count;
+            double brightRatio = (double)brightCount / count;
+            double meanChroma = sumChroma / count;
+
+            bool isBad =
+                darkRatio >= 0.88 ||
+                (meanLuma < 18.0 && dynamicRange < 35) ||
+                brightRatio >= 0.82 ||
+                (meanLuma > 232.0 && dynamicRange < 45) ||
+                (stdLuma < 14.0 && dynamicRange < 38);
+
+            double darkPenalty = darkRatio > 0.70 ? (darkRatio - 0.70) * 160.0 : 0.0;
+            double brightPenalty = brightRatio > 0.70 ? (brightRatio - 0.70) * 160.0 : 0.0;
+            double score = stdLuma + 0.5 * dynamicRange + 0.25 * meanChroma - darkPenalty - brightPenalty;
+
+            return new FrameQuality
+            {
+                MeanLuma = meanLuma,
+                StdLuma = stdLuma,
+                DynamicRange = dynamicRange,
+                DarkRatio = darkRatio,
+                BrightRatio = brightRatio,
+                MeanChroma = meanChroma,
+                Score = score,
+                IsBadFrame = isBad
+            };
+        }
+
+        public static void ComputePrefetchPriority(
+            int index,
+            int firstVisible,
+            int lastVisible,
+            int bufferStart,
+            int bufferEnd,
+            int totalCount,
+            out int priorityTier,
+            out int distanceOrder)
+        {
+            if (index >= firstVisible && index <= lastVisible)
+            {
+                priorityTier = 0;
+                distanceOrder = index;
+                return;
+            }
+
+            if (index >= bufferStart && index <= bufferEnd)
+            {
+                priorityTier = 1;
+                distanceOrder = index;
+                return;
+            }
+
+            priorityTier = 2;
+            if (index > lastVisible)
+            {
+                distanceOrder = index - lastVisible;
+            }
+            else
+            {
+                distanceOrder = Math.Max(0, totalCount - lastVisible) + (firstVisible - index);
+            }
+        }
+
+        bool ShouldBindUi(ThumbnailJob job)
+        {
+            if (job == null)
+                return false;
+
+            if (job.BindUiOnComplete)
+                return true;
+
+            lock (_queueLock)
+                return _lastMediaCount <= MemoryCacheCapacity ||
+                       (job.Index >= _lastBufferStart && job.Index <= _lastBufferEnd);
+        }
+
         public static void ComputeFitSize(int srcW, int srcH, int maxSize, out int targetW, out int targetH)
         {
             if (maxSize < 16)
@@ -746,57 +1225,98 @@ namespace mpvnet.Remote
             targetH = Math.Max(2, (int)Math.Round(srcH * scale));
         }
 
-        public static BitmapSource DecodeImageBytes(byte[] bytes, int maxSize = DefaultMaxSize)
+        static BitmapSource DetachBitmapSource(BitmapSource source)
         {
-            if (bytes == null || bytes.Length == 0)
+            if (source == null)
+                return null;
+
+            int w = source.PixelWidth;
+            int h = source.PixelHeight;
+            if (w <= 0 || h <= 0)
+                return source;
+
+            BitmapSource src = source;
+            if (src.Format != PixelFormats.Bgr32 &&
+                src.Format != PixelFormats.Bgra32 &&
+                src.Format != PixelFormats.Pbgra32)
+            {
+                src = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+            }
+
+            int stride = w * 4;
+            byte[] pixels = new byte[stride * h];
+            src.CopyPixels(pixels, stride, 0);
+
+            BitmapSource detached = BitmapSource.Create(
+                w,
+                h,
+                96,
+                96,
+                src.Format,
+                null,
+                pixels,
+                stride);
+
+            if (detached.CanFreeze)
+                detached.Freeze();
+
+            return detached;
+        }
+
+        public static BitmapSource DecodeImageStream(Stream stream, int maxSize = DefaultMaxSize)
+        {
+            if (stream == null || !stream.CanSeek)
                 return null;
 
             int targetMax = Math.Max(16, maxSize);
             try
             {
+                stream.Position = 0;
                 int origW = 0;
                 int origH = 0;
-                using (var probeMs = new MemoryStream(bytes, writable: false))
+                BitmapDecoder decoder = BitmapDecoder.Create(
+                    stream,
+                    BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
+                    BitmapCacheOption.None);
+                if (decoder.Frames.Count > 0)
                 {
-                    BitmapDecoder decoder = BitmapDecoder.Create(
-                        probeMs,
-                        BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
-                        BitmapCacheOption.None);
-                    if (decoder.Frames.Count > 0)
-                    {
-                        origW = decoder.Frames[0].PixelWidth;
-                        origH = decoder.Frames[0].PixelHeight;
-                    }
+                    origW = decoder.Frames[0].PixelWidth;
+                    origH = decoder.Frames[0].PixelHeight;
                 }
 
-                using (var ms = new MemoryStream(bytes, writable: false))
+                stream.Position = 0;
+                var bi = new BitmapImage();
+                bi.BeginInit();
+                bi.CacheOption = BitmapCacheOption.OnLoad;
+                bi.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+                if (origW > targetMax || origH > targetMax)
                 {
-                    var bi = new BitmapImage();
-                    bi.BeginInit();
-                    bi.CacheOption = BitmapCacheOption.OnLoad;
-                    bi.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-                    if (origW > targetMax || origH > targetMax)
-                    {
-                        if (origW >= origH)
-                            bi.DecodePixelWidth = targetMax;
-                        else
-                            bi.DecodePixelHeight = targetMax;
-                    }
-                    bi.StreamSource = ms;
-                    bi.EndInit();
-                    if (bi.CanFreeze)
-                        bi.Freeze();
-
-                    if (bi.PixelWidth > targetMax || bi.PixelHeight > targetMax)
-                        return ResizeBitmapIfNeeded(bi, targetMax);
-
-                    return bi;
+                    if (origW >= origH)
+                        bi.DecodePixelWidth = targetMax;
+                    else
+                        bi.DecodePixelHeight = targetMax;
                 }
+                bi.StreamSource = stream;
+                bi.EndInit();
+
+                if (bi.PixelWidth > targetMax || bi.PixelHeight > targetMax)
+                    return ResizeBitmapIfNeeded(bi, targetMax);
+
+                return DetachBitmapSource(bi);
             }
             catch
             {
                 return null;
             }
+        }
+
+        public static BitmapSource DecodeImageBytes(byte[] bytes, int maxSize = DefaultMaxSize)
+        {
+            if (bytes == null || bytes.Length == 0)
+                return null;
+
+            using (var ms = new MemoryStream(bytes, writable: false))
+                return DecodeImageStream(ms, maxSize);
         }
 
         public static BitmapSource ResizeBitmapIfNeeded(BitmapSource source, int maxSize)
@@ -819,9 +1339,7 @@ namespace mpvnet.Remote
 
             double scale = (double)maxSize / maxEdge;
             var transformed = new TransformedBitmap(source, new ScaleTransform(scale, scale));
-            if (transformed.CanFreeze)
-                transformed.Freeze();
-            return transformed;
+            return DetachBitmapSource(transformed);
         }
 
         public static string GetDiskCachePath(string cacheDir, string cacheKey)
@@ -840,20 +1358,19 @@ namespace mpvnet.Remote
 
             try
             {
-                byte[] data = File.ReadAllBytes(path);
-                if (data.Length == 0)
-                    return null;
-
-                BitmapImage bi;
-                using (var ms = new MemoryStream(data, writable: false))
+                BitmapSource detached;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
-                    bi = new BitmapImage();
+                    if (fs.Length == 0)
+                        return null;
+
+                    var bi = new BitmapImage();
                     bi.BeginInit();
                     bi.CacheOption = BitmapCacheOption.OnLoad;
-                    bi.StreamSource = ms;
+                    bi.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+                    bi.StreamSource = fs;
                     bi.EndInit();
-                    if (bi.CanFreeze)
-                        bi.Freeze();
+                    detached = DetachBitmapSource(bi);
                 }
 
                 // True LRU touch with throttling so frequent hits do not thrash disk metadata.
@@ -866,7 +1383,7 @@ namespace mpvnet.Remote
                 }
                 catch { }
 
-                return bi;
+                return detached;
             }
             catch
             {
@@ -1044,7 +1561,10 @@ namespace mpvnet.Remote
             _memoryCache.Clear();
             _negativeCache.Clear();
             lock (_queueLock)
+            {
                 _sessionFailedKeys.Clear();
+                _prefetchedKeys.Clear();
+            }
 
             string dir = DiskCacheDirectory;
             return Task.Run(() => ClearAllDiskCache(dir));
@@ -1110,7 +1630,10 @@ namespace mpvnet.Remote
                 byte ignored;
                 _negativeCache.TryRemove(key, out ignored);
                 lock (_queueLock)
+                {
                     _sessionFailedKeys.Remove(key);
+                    _prefetchedKeys.Remove(key);
+                }
 
                 string diskPath = GetDiskCachePath(DiskCacheDirectory, key);
                 if (File.Exists(diskPath))
@@ -1182,6 +1705,10 @@ namespace mpvnet.Remote
                 _inFlightKeys.Clear();
                 _heavyInFlightKeys.Clear();
                 _sessionFailedKeys.Clear();
+                _prefetchedKeys.Clear();
+                _lastBufferStart = 0;
+                _lastBufferEnd = -1;
+                _lastMediaCount = 0;
             }
 
             SafeCancelDispose(oldCts);
@@ -1202,10 +1729,15 @@ namespace mpvnet.Remote
                 _inFlightKeys.Clear();
                 _heavyInFlightKeys.Clear();
                 _sessionFailedKeys.Clear();
+                _prefetchedKeys.Clear();
+                _lastBufferStart = 0;
+                _lastBufferEnd = -1;
+                _lastMediaCount = 0;
             }
 
             SafeCancelDispose(oldCts);
             LocalStreamProxy.Instance.CancelThumbnailStreams();
+            DisposePooledWorkers(synchronous: false);
         }
 
         public void ClearNegativeCache()
@@ -1244,9 +1776,19 @@ namespace mpvnet.Remote
             int rangeStart = Math.Max(0, firstIndex - buffer);
             int rangeEnd = Math.Min(count - 1, lastIndex + buffer);
 
-            var newJobs = new List<ThumbnailJob>();
+            int mediaCount = 0;
+            for (int i = 0; i < count; i++)
+            {
+                RemoteFileItem it = visibleItems[i];
+                if (it != null && !it.IsDirectory && (it.IsImage || it.IsVideo || it.IsAudio))
+                    mediaCount++;
+            }
 
-            for (int i = rangeStart; i <= rangeEnd; i++)
+            var newJobs = new List<ThumbnailJob>();
+            var allVisibleKeys = new HashSet<string>(StringComparer.Ordinal);
+            var priorityByKey = new Dictionary<string, Tuple<int, int, int, bool>>(StringComparer.Ordinal);
+
+            for (int i = 0; i < count; i++)
             {
                 RemoteFileItem item = visibleItems[i];
                 if (item == null || item.IsDirectory)
@@ -1255,24 +1797,47 @@ namespace mpvnet.Remote
                 if (!item.IsImage && !item.IsVideo && !item.IsAudio)
                     continue;
 
+                int tier;
+                int order;
+                ComputePrefetchPriority(i, firstIndex, lastIndex, rangeStart, rangeEnd, count, out tier, out order);
+                bool bindUi = tier <= 1 || mediaCount <= MemoryCacheCapacity;
+
                 RemoteFileItem sidecarCover = RemoteBrowserSortHelper.FindSidecarCover(item, coverLookup);
                 string key = ComputeCacheKey(sourceSnapshot.Id, item.FullPath, item.Size, item.ModifiedTime, sidecarCover);
+                allVisibleKeys.Add(key);
+                if (!priorityByKey.ContainsKey(key))
+                    priorityByKey[key] = Tuple.Create(i, tier, order, bindUi);
 
-                // Fast path: memory cache hit updates immediately on UI thread.
-                BitmapSource memHit;
-                if (_memoryCache.TryGet(key, out memHit))
+                if (bindUi)
                 {
-                    if (!ReferenceEquals(item.Thumbnail, memHit))
-                        item.Thumbnail = memHit;
-                    item.IsThumbnailLoading = false;
-                    continue;
+                    // Fast path: memory cache hit updates immediately on UI thread.
+                    BitmapSource memHit;
+                    if (_memoryCache.TryGet(key, out memHit))
+                    {
+                        if (!ReferenceEquals(item.Thumbnail, memHit))
+                            item.Thumbnail = memHit;
+                        item.IsThumbnailLoading = false;
+                        continue;
+                    }
+
+                    if (item.HasThumbnail)
+                        continue;
+                }
+                else
+                {
+                    bool alreadyPrefetched;
+                    lock (_queueLock)
+                        alreadyPrefetched = _prefetchedKeys.Contains(key);
+
+                    if (alreadyPrefetched || item.HasThumbnail)
+                        continue;
                 }
 
                 bool failedThisSession;
                 lock (_queueLock)
                     failedThisSession = _sessionFailedKeys.Contains(key);
 
-                if (item.HasThumbnail || _negativeCache.ContainsKey(key) || failedThisSession)
+                if (_negativeCache.ContainsKey(key) || failedThisSession)
                     continue;
 
                 newJobs.Add(new ThumbnailJob
@@ -1283,7 +1848,9 @@ namespace mpvnet.Remote
                     Item = item,
                     SidecarCover = sidecarCover,
                     CacheKey = key,
-                    IsVisible = i >= firstIndex && i <= lastIndex
+                    PriorityTier = tier,
+                    DistanceOrder = order,
+                    BindUiOnComplete = bindUi
                 });
             }
 
@@ -1293,18 +1860,38 @@ namespace mpvnet.Remote
                 if (gen != _generation || _sessionCts != cts || cts.IsCancellationRequested)
                     return;
 
-                // Replace unstarted light queue with visible items first, then margin items.
-                // Also prune unstarted heavy jobs that scrolled out of the current window.
-                var desiredKeys = new HashSet<string>(newJobs.Select(j => j.CacheKey), StringComparer.Ordinal);
-                _heavyPendingJobs.RemoveAll(j => !desiredKeys.Contains(j.CacheKey));
+                _lastBufferStart = rangeStart;
+                _lastBufferEnd = rangeEnd;
+                _lastMediaCount = mediaCount;
+
+                // Preserve off-screen background prefetch jobs; only drop items no longer in visibleItems.
+                // Re-prioritize surviving heavy jobs immediately when the user scrolls or jumps.
+                _heavyPendingJobs.RemoveAll(j => !allVisibleKeys.Contains(j.CacheKey));
+                for (int i = 0; i < _heavyPendingJobs.Count; i++)
+                {
+                    ThumbnailJob hj = _heavyPendingJobs[i];
+                    Tuple<int, int, int, bool> pr;
+                    if (priorityByKey.TryGetValue(hj.CacheKey, out pr))
+                    {
+                        hj.Index = pr.Item1;
+                        hj.PriorityTier = pr.Item2;
+                        hj.DistanceOrder = pr.Item3;
+                        hj.BindUiOnComplete = pr.Item4;
+                    }
+                }
+                _heavyPendingJobs = _heavyPendingJobs
+                    .OrderBy(j => j.PriorityTier)
+                    .ThenBy(j => j.DistanceOrder)
+                    .ToList();
+
                 var heavyPendingKeys = new HashSet<string>(_heavyPendingJobs.Select(j => j.CacheKey), StringComparer.Ordinal);
 
                 _pendingJobs = newJobs
                     .Where(j => !_inFlightKeys.Contains(j.CacheKey) &&
                                 !_heavyInFlightKeys.Contains(j.CacheKey) &&
                                 !heavyPendingKeys.Contains(j.CacheKey))
-                    .OrderByDescending(j => j.IsVisible)
-                    .ThenBy(j => j.Index)
+                    .OrderBy(j => j.PriorityTier)
+                    .ThenBy(j => j.DistanceOrder)
                     .ToList();
 
                 if (_pendingJobs.Count > 0 && Interlocked.CompareExchange(ref _pumpActive, 1, 0) == 0)
@@ -1404,11 +1991,22 @@ namespace mpvnet.Remote
                     if (ct.IsCancellationRequested || job.Generation != Volatile.Read(ref _generation))
                         return;
 
+                    bool bindUi = ShouldBindUi(job);
+                    if (!bindUi && File.Exists(GetDiskCachePath(DiskCacheDirectory, job.CacheKey)))
+                    {
+                        lock (_queueLock)
+                            _prefetchedKeys.Add(job.CacheKey);
+                        return;
+                    }
+
                     bmp = TryLoadFromDiskCache(DiskCacheDirectory, job.CacheKey);
                     if (bmp != null)
                     {
                         _memoryCache.Put(job.CacheKey, bmp);
-                        ApplyThumbnailToItem(job, bmp);
+                        lock (_queueLock)
+                            _prefetchedKeys.Add(job.CacheKey);
+                        if (ShouldBindUi(job))
+                            ApplyThumbnailToItem(job, bmp);
                         return;
                     }
 
@@ -1430,7 +2028,10 @@ namespace mpvnet.Remote
                         _memoryCache.Put(job.CacheKey, bmp);
                         SaveToDiskCache(DiskCacheDirectory, job.CacheKey, bmp, DefaultMaxSize);
                         SchedulePruneIfDue();
-                        ApplyThumbnailToItem(job, bmp);
+                        lock (_queueLock)
+                            _prefetchedKeys.Add(job.CacheKey);
+                        if (ShouldBindUi(job))
+                            ApplyThumbnailToItem(job, bmp);
                         return;
                     }
                 }
@@ -1475,8 +2076,8 @@ namespace mpvnet.Remote
 
                 _heavyPendingJobs.Add(job);
                 _heavyPendingJobs = _heavyPendingJobs
-                    .OrderByDescending(j => j.IsVisible)
-                    .ThenBy(j => j.Index)
+                    .OrderBy(j => j.PriorityTier)
+                    .ThenBy(j => j.DistanceOrder)
                     .ToList();
 
                 if (Interlocked.CompareExchange(ref _heavyPumpActive, 1, 0) == 0)
@@ -1497,21 +2098,33 @@ namespace mpvnet.Remote
                 while (!ct.IsCancellationRequested && !_disposed)
                 {
                     ThumbnailJob job = null;
-                    int maxConcurrent = MpvConcurrencyRemote;
+                    int desiredConcurrency = MpvConcurrencyRemote;
 
                     lock (_queueLock)
                     {
                         if (startedGen != _generation || _heavyPendingJobs.Count == 0)
                             break;
 
-                        job = _heavyPendingJobs[0];
-                        _heavyPendingJobs.RemoveAt(0);
-                        if (_heavyInFlightKeys.Contains(job.CacheKey))
-                            continue;
+                        ThumbnailJob peek = _heavyPendingJobs[0];
+                        if (peek.Source != null && peek.Source.Protocol == RemoteProtocol.Smb && peek.PriorityTier <= 1)
+                            desiredConcurrency = MpvConcurrencySmb;
 
-                        _heavyInFlightKeys.Add(job.CacheKey);
-                        if (job.Source != null && job.Source.Protocol == RemoteProtocol.Smb)
-                            maxConcurrent = MpvConcurrencySmb;
+                        if (running.Count < desiredConcurrency)
+                        {
+                            job = peek;
+                            _heavyPendingJobs.RemoveAt(0);
+                            if (_heavyInFlightKeys.Contains(job.CacheKey))
+                                continue;
+
+                            _heavyInFlightKeys.Add(job.CacheKey);
+                        }
+                    }
+
+                    if (job == null)
+                    {
+                        await Task.WhenAny(running).ConfigureAwait(false);
+                        running.RemoveAll(r => r.IsCompleted);
+                        continue;
                     }
 
                     ThumbnailJob captured = job;
@@ -1528,13 +2141,7 @@ namespace mpvnet.Remote
                         }
                     });
                     running.Add(t);
-
                     running.RemoveAll(r => r.IsCompleted);
-                    if (running.Count >= maxConcurrent)
-                    {
-                        await Task.WhenAny(running).ConfigureAwait(false);
-                        running.RemoveAll(r => r.IsCompleted);
-                    }
                 }
             }
             finally
@@ -1584,7 +2191,10 @@ namespace mpvnet.Remote
                     _memoryCache.Put(job.CacheKey, bmp);
                     SaveToDiskCache(DiskCacheDirectory, job.CacheKey, bmp, DefaultMaxSize);
                     SchedulePruneIfDue();
-                    ApplyThumbnailToItem(job, bmp);
+                    lock (_queueLock)
+                        _prefetchedKeys.Add(job.CacheKey);
+                    if (ShouldBindUi(job))
+                        ApplyThumbnailToItem(job, bmp);
                 }
                 else if (definitiveNoThumb)
                 {
@@ -1614,7 +2224,6 @@ namespace mpvnet.Remote
             if (imageItem.Size > MaxImageBytes)
                 return null;
 
-            byte[] bytes;
             if (source.Protocol == RemoteProtocol.Smb)
             {
                 string unc = PrepareAndGetSmbUnc(source, imageItem.FullPath);
@@ -1625,39 +2234,111 @@ namespace mpvnet.Remote
                 if (info.Length <= 0 || info.Length > MaxImageBytes)
                     return null;
 
-                bytes = await Task.Run(() => File.ReadAllBytes(unc), ct).ConfigureAwait(false);
-            }
-            else
-            {
-                using (IRemoteFileClient client = RemoteClientFactory.Create(source))
-                using (RemoteStreamHandle handle = await client.OpenReadAsync(imageItem.FullPath, 0, null, ct).ConfigureAwait(false))
+                return await Task.Run(() =>
                 {
-                    if (handle.Length > MaxImageBytes)
-                        return null;
+                    using (var fs = new FileStream(unc, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        return DecodeImageStream(fs, DefaultMaxSize);
+                }, ct).ConfigureAwait(false);
+            }
 
-                    using (var ms = new MemoryStream())
+            using (IRemoteFileClient client = RemoteClientFactory.Create(source))
+            using (RemoteStreamHandle handle = await client.OpenReadAsync(imageItem.FullPath, 0, null, ct).ConfigureAwait(false))
+            {
+                if (handle.Length > MaxImageBytes)
+                    return null;
+
+                using (var ms = new MemoryStream())
+                {
+                    byte[] buf = new byte[32 * 1024];
+                    long total = 0;
+                    while (true)
                     {
-                        byte[] buf = new byte[32 * 1024];
-                        long total = 0;
-                        while (true)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            int read = await handle.Stream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false);
-                            if (read <= 0)
-                                break;
+                        ct.ThrowIfCancellationRequested();
+                        int read = await handle.Stream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false);
+                        if (read <= 0)
+                            break;
 
-                            total += read;
-                            if (total > MaxImageBytes)
-                                return null;
+                        total += read;
+                        if (total > MaxImageBytes)
+                            return null;
 
-                            ms.Write(buf, 0, read);
-                        }
-                        bytes = ms.ToArray();
+                        ms.Write(buf, 0, read);
+                    }
+
+                    ms.Position = 0;
+                    return DecodeImageStream(ms, DefaultMaxSize);
+                }
+            }
+        }
+
+        HeadlessMpvWorker AcquireWorker()
+        {
+            lock (_workerPoolLock)
+            {
+                while (_workerPool.Count > 0)
+                {
+                    HeadlessMpvWorker w = _workerPool.Pop();
+                    if (w != null && !w.IsFaulted && !_disposed)
+                        return w;
+                    try { w?.Dispose(); } catch { }
+                }
+            }
+
+            return new HeadlessMpvWorker();
+        }
+
+        void ReleaseOrDisposeWorker(HeadlessMpvWorker worker, bool allowReuse)
+        {
+            if (worker == null)
+                return;
+
+            if (allowReuse && !_disposed && !worker.IsFaulted && worker.ResetAfterFile())
+            {
+                lock (_workerPoolLock)
+                {
+                    if (!_disposed && _workerPool.Count < MpvConcurrencySmb)
+                    {
+                        _workerPool.Push(worker);
+                        if (_workerIdleTimer == null)
+                            _workerIdleTimer = new Timer(_ => DisposePooledWorkers(synchronous: true), null, WorkerPoolIdleDisposeMs, Timeout.Infinite);
+                        else
+                            _workerIdleTimer.Change(WorkerPoolIdleDisposeMs, Timeout.Infinite);
+                        return;
                     }
                 }
             }
 
-            return DecodeImageBytes(bytes, DefaultMaxSize);
+            try { worker.Dispose(); } catch { }
+        }
+
+        void DisposePooledWorkers(bool synchronous)
+        {
+            List<HeadlessMpvWorker> drained = null;
+            lock (_workerPoolLock)
+            {
+                try { _workerIdleTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                if (_workerPool.Count > 0)
+                {
+                    drained = new List<HeadlessMpvWorker>(_workerPool);
+                    _workerPool.Clear();
+                }
+            }
+
+            if (drained == null || drained.Count == 0)
+                return;
+
+            Action disposeAll = () =>
+            {
+                foreach (HeadlessMpvWorker w in drained)
+                {
+                    try { w?.Dispose(); } catch { }
+                }
+            };
+
+            if (synchronous)
+                disposeAll();
+            else
+                Task.Run(disposeAll);
         }
 
         async Task<Tuple<BitmapSource, bool>> ExtractViaHeadlessMpvAsync(RemoteSource source, RemoteFileItem item, CancellationToken ct)
@@ -1685,7 +2366,7 @@ namespace mpvnet.Remote
                 if (string.IsNullOrEmpty(targetUrl))
                     return Tuple.Create<BitmapSource, bool>(null, false);
 
-                worker = new HeadlessMpvWorker();
+                worker = AcquireWorker();
 
                 string capturedUrl = targetUrl;
                 return await Task.Run(() =>
@@ -1704,28 +2385,28 @@ namespace mpvnet.Remote
             }
             finally
             {
-                // Cut off any trailing libmpv readahead socket immediately before mpv_destroy
-                // so disposal finishes quickly and wastes zero extra remote bandwidth.
+                // Cut off any trailing libmpv readahead socket immediately and remove the proxy entry
+                // before stopping/returning the worker so ResetAfterFile finishes promptly with zero entry leak.
                 if (!isSmb && !string.IsNullOrEmpty(targetUrl))
-                    LocalStreamProxy.Instance.CancelThumbnailUrl(targetUrl);
+                    LocalStreamProxy.Instance.UnregisterThumbnailUrl(targetUrl);
 
-                HeadlessMpvWorker toDispose = worker;
-                if (ct.IsCancellationRequested)
+                HeadlessMpvWorker toRelease = worker;
+                if (ct.IsCancellationRequested || _disposed)
                 {
                     gate.Release();
-                    if (toDispose != null)
+                    if (toRelease != null)
                     {
                         var _ = Task.Run(() =>
                         {
-                            try { toDispose.Dispose(); } catch { }
+                            try { toRelease.Dispose(); } catch { }
                         });
                     }
                 }
                 else
                 {
-                    // Dispose synchronously BEFORE releasing the gate so peak live libmpv workers
-                    // never exceed the concurrency cap (prevents 2x memory pile-up).
-                    try { toDispose?.Dispose(); } catch { }
+                    // Reset/return (or dispose) synchronously BEFORE releasing the gate so peak live
+                    // libmpv workers never exceed the concurrency cap and reset completes before reuse.
+                    ReleaseOrDisposeWorker(toRelease, allowReuse: true);
                     gate.Release();
                 }
             }
@@ -1792,6 +2473,15 @@ namespace mpvnet.Remote
             _disposed = true;
             CancelSession();
 
+            Timer timer;
+            lock (_workerPoolLock)
+            {
+                timer = _workerIdleTimer;
+                _workerIdleTimer = null;
+            }
+            try { timer?.Dispose(); } catch { }
+
+            DisposePooledWorkers(synchronous: true);
             _memoryCache.Clear();
         }
     }
