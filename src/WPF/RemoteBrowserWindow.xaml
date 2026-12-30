@@ -13,7 +13,9 @@
     Foreground="{Binding Theme.Foreground}"
     Background="{Binding Theme.Background}"
     WindowStartupLocation="CenterScreen"
-    PreviewKeyDown="Window_PreviewKeyDown">
+    PreviewKeyDown="Window_PreviewKeyDown"
+    PreviewMouseDown="Window_PreviewMouseDown"
+    PreviewMouseUp="Window_PreviewMouseUp">
 
     <Window.Resources>
         <Style x:Key="ToolbarButtonStyle" TargetType="Button">

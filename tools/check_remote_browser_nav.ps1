@@ -36,5 +36,19 @@ Assert (-not [mpvnet.RemoteBrowserWindow]::IsCurrentDirectoryLoad(2, 2, $false, 
 # Same source, switched directory
 Assert (-not [mpvnet.RemoteBrowserWindow]::IsCurrentDirectoryLoad(2, 2, $false, 'sftp-1', 'sftp-1', '/a', '/b')) 'Different directory path returns false'
 
+# Mouse side-button navigation mapping
+Assert ([mpvnet.RemoteBrowserWindow]::ResolveNavigationDirection([System.Windows.Input.MouseButton]::XButton1) -eq -1) 'ResolveNavigationDirection maps XButton1 to Back (-1)'
+Assert ([mpvnet.RemoteBrowserWindow]::ResolveNavigationDirection([System.Windows.Input.MouseButton]::XButton2) -eq 1) 'ResolveNavigationDirection maps XButton2 to Forward (1)'
+Assert ([mpvnet.RemoteBrowserWindow]::ResolveNavigationDirection([System.Windows.Input.MouseButton]::Left) -eq 0) 'ResolveNavigationDirection ignores Left button (0)'
+Assert ([mpvnet.RemoteBrowserWindow]::ResolveNavigationDirection([System.Windows.Input.MouseButton]::Right) -eq 0) 'ResolveNavigationDirection ignores Right button (0)'
+Assert ([mpvnet.RemoteBrowserWindow]::ResolveNavigationDirection([System.Windows.Input.MouseButton]::Middle) -eq 0) 'ResolveNavigationDirection ignores Middle button (0)'
+
+# XAML declares PreviewMouseDown and PreviewMouseUp handlers on root Window
+$xamlPath = Join-Path $PSScriptRoot '..\src\WPF\RemoteBrowserWindow.xaml'
+[xml]$xaml = Get-Content -Raw -Encoding UTF8 $xamlPath
+$root = $xaml.DocumentElement
+Assert ($root.GetAttribute('PreviewMouseDown') -eq 'Window_PreviewMouseDown') 'RemoteBrowserWindow.xaml wires PreviewMouseDown'
+Assert ($root.GetAttribute('PreviewMouseUp') -eq 'Window_PreviewMouseUp') 'RemoteBrowserWindow.xaml wires PreviewMouseUp'
+
 if ($failed -gt 0) { Write-Error "FAILED $failed"; exit 1 }
 Write-Host 'all checks passed'

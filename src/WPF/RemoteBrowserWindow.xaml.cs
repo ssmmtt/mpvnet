@@ -1178,24 +1178,66 @@ namespace mpvnet
                 CancelActiveLoad(userCancelled: true);
         }
 
-        void BackButton_Click(object sender, RoutedEventArgs e)
+        public static int ResolveNavigationDirection(MouseButton button)
         {
-            if (_backHistory.Count == 0)
-                return;
+            if (button == MouseButton.XButton1)
+                return -1;
+            if (button == MouseButton.XButton2)
+                return 1;
+            return 0;
+        }
+
+        bool NavigateBack()
+        {
+            if (_activeSource == null || _backHistory.Count == 0)
+                return false;
 
             _forwardHistory.Push(_currentPath);
             string prev = _backHistory.Pop();
             NavigateToPath(prev, recordHistory: false);
+            return true;
         }
 
-        void ForwardButton_Click(object sender, RoutedEventArgs e)
+        bool NavigateForward()
         {
-            if (_forwardHistory.Count == 0)
-                return;
+            if (_activeSource == null || _forwardHistory.Count == 0)
+                return false;
 
             _backHistory.Push(_currentPath);
             string next = _forwardHistory.Pop();
             NavigateToPath(next, recordHistory: false);
+            return true;
+        }
+
+        void BackButton_Click(object sender, RoutedEventArgs e)
+        {
+            NavigateBack();
+        }
+
+        void ForwardButton_Click(object sender, RoutedEventArgs e)
+        {
+            NavigateForward();
+        }
+
+        void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            int dir = ResolveNavigationDirection(e.ChangedButton);
+            if (dir < 0)
+            {
+                NavigateBack();
+                e.Handled = true;
+            }
+            else if (dir > 0)
+            {
+                NavigateForward();
+                e.Handled = true;
+            }
+        }
+
+        void Window_PreviewMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (ResolveNavigationDirection(e.ChangedButton) != 0)
+                e.Handled = true;
         }
 
         void UpButton_Click(object sender, RoutedEventArgs e)
@@ -1902,7 +1944,18 @@ namespace mpvnet
 
         void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
-            if (e.Key == Key.F5)
+            Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (key == Key.BrowserBack || (key == Key.Left && Keyboard.Modifiers == ModifierKeys.Alt))
+            {
+                NavigateBack();
+                e.Handled = true;
+            }
+            else if (key == Key.BrowserForward || (key == Key.Right && Keyboard.Modifiers == ModifierKeys.Alt))
+            {
+                NavigateForward();
+                e.Handled = true;
+            }
+            else if (e.Key == Key.F5)
             {
                 RefreshButton_Click(sender, e);
                 e.Handled = true;
